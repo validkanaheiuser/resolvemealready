@@ -1,13 +1,16 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <CoreMotion/CoreMotion.h>
-#import <CommonCrypto/CommonDigest.h>
+#import <CoreLocation/CoreLocation.h>
+#import <WebKit/WebKit.h>
+#import <Security/Security.h>
 #import <mach-o/dyld.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <sys/stat.h>
 #import <sys/socket.h>
 #import <sys/sysctl.h>
+#import <sys/utsname.h>
 #import <netinet/in.h>
 #import <ifaddrs.h>
 #import <unistd.h>
@@ -72,6 +75,18 @@ static bool is_jb_path(const char *p) {
     };
     for (size_t i = 0; i < sizeof(tokens)/sizeof(tokens[0]); i++) {
         if (strstr(p, tokens[i])) return true;
+    }
+    return false;
+}
+
+static bool is_static_media_url(NSString *url) {
+    if (!url.length) return true;
+    NSString *low = url.lowercaseString;
+    if ([low containsString:@"walmartimages.com"] &&
+        ([low containsString:@".png"] || [low containsString:@".jpg"] ||
+         [low containsString:@".jpeg"] || [low containsString:@".webp"] ||
+         [low containsString:@".gif"])) {
+        return true;
     }
     return false;
 }
@@ -166,6 +181,48 @@ static int hook_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, vo
                 @"ret": @(r),
                 @"bytes": oldlenp ? @(*oldlenp) : @(0),
                 @"caller": @(c)
+            });
+        }
+        g_in_probe = 0;
+    }
+    return r;
+}
+
+static int (*orig_sysctlbyname)(const char *, void *, size_t *, void *, size_t) = NULL;
+static int hook_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+    int r = orig_sysctlbyname(name, oldp, oldlenp, newp, newlen);
+    if (!g_in_probe && name && r == 0 && oldp && oldlenp && *oldlenp > 0) {
+        g_in_probe = 1;
+        const char *c = caller_image(__builtin_return_address(0));
+        if (is_sdk_or_app_caller(c)) {
+            NSString *val = @"";
+            if (strstr(name, "memsize") && *oldlenp == 8) {
+                uint64_t v = *(uint64_t *)oldp;
+                val = [NSString stringWithFormat:@"%llu", v];
+            } else if (*oldlenp < 256) {
+                val = [[NSString alloc] initWithBytes:oldp length:strnlen((const char *)oldp, *oldlenp) encoding:NSUTF8StringEncoding] ?: @"";
+            }
+            probe_log(@"sysctlbyname_sdk", @{@"name": @(name), @"val": val, @"caller": @(c)});
+        }
+        g_in_probe = 0;
+    }
+    return r;
+}
+
+static int (*orig_uname)(struct utsname *) = NULL;
+static int hook_uname(struct utsname *u) {
+    int r = orig_uname(u);
+    if (!g_in_probe && r == 0 && u) {
+        g_in_probe = 1;
+        const char *c = caller_image(__builtin_return_address(0));
+        if (is_sdk_or_app_caller(c)) {
+            probe_log(@"uname_sdk", @{
+                @"caller": @(c),
+                @"sysname": @(u->sysname),
+                @"nodename": @(u->nodename),
+                @"release": @(u->release),
+                @"version": @(u->version),
+                @"machine": @(u->machine)
             });
         }
         g_in_probe = 0;
@@ -301,21 +358,12 @@ static BOOL hook_fileExists(id self, SEL _cmd, NSString *path) {
     return r;
 }
 
-// --- NSURLSession plaintext request logger ---
+// --- NSURLSession FULL API Request + Response Capture ---
 static void log_url_request(NSString *selName, NSURLRequest *req, NSData *extraBody) {
     if (!req || !req.URL) return;
     NSString *url = req.URL.absoluteString ?: @"";
-    NSString *low = url.lowercaseString;
-    if (!([low containsString:@"perimeterx"] ||
-          [low containsString:@"drfdisvc"] ||
-          [low containsString:@"online-metrix"] ||
-          [low containsString:@"analytics.mobile"] ||
-          [low containsString:@"iovation"] ||
-          [low containsString:@"mpsnare"] ||
-          [low containsString:@"walmart.com/orchestra"] ||
-          [low containsString:@"walmart.com/swag"])) {
-        return;
-    }
+    if (is_static_media_url(url)) return;
+
     NSData *body = extraBody ?: req.HTTPBody;
     NSString *bodyStr = @"";
     if (body.length > 0) {
@@ -333,16 +381,58 @@ static void log_url_request(NSString *selName, NSURLRequest *req, NSData *extraB
     });
 }
 
+static void log_url_response(NSString *url, NSURLResponse *resp, NSData *data, NSError *err) {
+    if (!url.length || is_static_media_url(url)) return;
+    NSInteger status = 0;
+    NSDictionary *hdrs = @{};
+    if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+        status = hr.statusCode;
+        hdrs = hr.allHeaderFields ?: @{};
+    }
+    NSString *bodyStr = @"";
+    if (data.length > 0) {
+        NSUInteger cap = data.length > 16384 ? 16384 : data.length;
+        NSString *s = [[NSString alloc] initWithBytes:data.bytes length:cap encoding:NSUTF8StringEncoding];
+        bodyStr = s ?: [NSString stringWithFormat:@"<binary len=%lu>", (unsigned long)data.length];
+    }
+    probe_log(@"net_resp", @{
+        @"url": url,
+        @"status": @(status),
+        @"error": err ? (err.localizedDescription ?: @"err") : @"",
+        @"headers": hdrs,
+        @"body_len": @(data.length),
+        @"body": bodyStr
+    });
+}
+
+typedef void (^NSDataTaskCH)(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error);
+
 static id (*orig_dataTask)(id, SEL, NSURLRequest *) = NULL;
 static id hook_dataTask(id self, SEL _cmd, NSURLRequest *req) {
     log_url_request(@"dataTaskWithRequest:", req, nil);
     return orig_dataTask(self, _cmd, req);
 }
 
+static id (*orig_dataTaskURL)(id, SEL, NSURL *) = NULL;
+static id hook_dataTaskURL(id self, SEL _cmd, NSURL *url) {
+    if (url) log_url_request(@"dataTaskWithURL:", [NSURLRequest requestWithURL:url], nil);
+    return orig_dataTaskURL(self, _cmd, url);
+}
+
 static id (*orig_dataTaskCH)(id, SEL, NSURLRequest *, id) = NULL;
 static id hook_dataTaskCH(id self, SEL _cmd, NSURLRequest *req, id ch) {
     log_url_request(@"dataTaskWithRequest:completionHandler:", req, nil);
-    return orig_dataTaskCH(self, _cmd, req, ch);
+    if (!ch || !req.URL || is_static_media_url(req.URL.absoluteString)) {
+        return orig_dataTaskCH(self, _cmd, req, ch);
+    }
+    NSString *u = [req.URL.absoluteString copy];
+    NSDataTaskCH origBlock = [ch copy];
+    NSDataTaskCH wrapped = ^(NSData *data, NSURLResponse *resp, NSError *err) {
+        log_url_response(u, resp, data, err);
+        origBlock(data, resp, err);
+    };
+    return orig_dataTaskCH(self, _cmd, req, wrapped);
 }
 
 static id (*orig_uploadData)(id, SEL, NSURLRequest *, NSData *) = NULL;
@@ -354,10 +444,19 @@ static id hook_uploadData(id self, SEL _cmd, NSURLRequest *req, NSData *data) {
 static id (*orig_uploadDataCH)(id, SEL, NSURLRequest *, NSData *, id) = NULL;
 static id hook_uploadDataCH(id self, SEL _cmd, NSURLRequest *req, NSData *data, id ch) {
     log_url_request(@"uploadTaskWithRequest:fromData:completionHandler:", req, data);
-    return orig_uploadDataCH(self, _cmd, req, data, ch);
+    if (!ch || !req.URL || is_static_media_url(req.URL.absoluteString)) {
+        return orig_uploadDataCH(self, _cmd, req, data, ch);
+    }
+    NSString *u = [req.URL.absoluteString copy];
+    NSDataTaskCH origBlock = [ch copy];
+    NSDataTaskCH wrapped = ^(NSData *rdata, NSURLResponse *resp, NSError *err) {
+        log_url_response(u, resp, rdata, err);
+        origBlock(rdata, resp, err);
+    };
+    return orig_uploadDataCH(self, _cmd, req, data, wrapped);
 }
 
-// --- Touch & Event logger ---
+// --- Touch, Swipe & CoreMotion Event logger ---
 static void (*orig_sendEvent)(id, SEL, UIEvent *) = NULL;
 static void hook_sendEvent(id self, SEL _cmd, UIEvent *event) {
     if (event && event.type == UIEventTypeTouches) {
@@ -387,6 +486,42 @@ static void hook_sendEvent(id self, SEL _cmd, UIEvent *event) {
     orig_sendEvent(self, _cmd, event);
 }
 
+static void (*orig_startDM)(id, SEL, NSOperationQueue *, CMDeviceMotionHandler) = NULL;
+static void hook_startDM(id self, SEL _cmd, NSOperationQueue *q, CMDeviceMotionHandler handler) {
+    probe_log(@"motion_start", @{@"type": @"deviceMotion"});
+    if (!handler) { orig_startDM(self, _cmd, q, handler); return; }
+    __block double lastLog = 0;
+    CMDeviceMotionHandler origH = [handler copy];
+    CMDeviceMotionHandler wrapped = ^(CMDeviceMotion *motion, NSError *error) {
+        if (motion) {
+            double now = CACurrentMediaTime();
+            if (now - lastLog >= 1.0) {
+                lastLog = now;
+                probe_log(@"motion_dm", @{
+                    @"pitch": @(motion.attitude.pitch),
+                    @"roll": @(motion.attitude.roll),
+                    @"yaw": @(motion.attitude.yaw),
+                    @"gx": @(motion.gravity.x), @"gy": @(motion.gravity.y), @"gz": @(motion.gravity.z),
+                    @"rx": @(motion.rotationRate.x), @"ry": @(motion.rotationRate.y), @"rz": @(motion.rotationRate.z)
+                });
+            }
+        }
+        origH(motion, error);
+    };
+    orig_startDM(self, _cmd, q, wrapped);
+}
+
+// --- WKWebView observer ---
+static id (*orig_wk_load)(id, SEL, NSURLRequest *) = NULL;
+static id hook_wk_load(id self, SEL _cmd, NSURLRequest *req) {
+    NSString *ua = [self valueForKey:@"customUserAgent"] ?: @"";
+    probe_log(@"wk_load", @{
+        @"url": req.URL.absoluteString ?: @"",
+        @"customUA": ua
+    });
+    return orig_wk_load(self, _cmd, req);
+}
+
 // --- FraudForce & TMXProfiling observers ---
 static NSString *(*orig_ff_blackbox)(id, SEL) = NULL;
 static NSString *hook_ff_blackbox(id self, SEL _cmd) {
@@ -412,22 +547,18 @@ static void invoke_app_sdk_checks(void) {
     for (uint32_t i = 0; i < cnt; i++) {
         const char *nm = _dyld_get_image_name(i);
         if (!nm) continue;
-        if (strstr(nm, "PerimeterX_SDK")) px_base = (uintptr_t)_dyld_get_image_header(i);
+        if (strstr(nm, "PerimeterX")) px_base = (uintptr_t)_dyld_get_image_header(i);
         else if (strstr(nm, "FraudForce.framework/FraudForce")) ff_base = (uintptr_t)_dyld_get_image_header(i);
         else if (strstr(nm, "TMXProfiling.framework/TMXProfiling")) tmx_base = (uintptr_t)_dyld_get_image_header(i);
     }
 
-    // 1. PerimeterX sub_5A1DC (direct call)
     id px5a1dc = [NSNull null];
     if (px_base) {
         int (*fn_px_jb)(void) = (int (*)(void))(px_base + 0x5a1dc);
         px5a1dc = @(fn_px_jb());
     }
 
-    // 2. FraudForce FFMClassOneFour direct detector calls + blackbox
-    id ff_cofo02 = [NSNull null];
-    id ff_dbg = [NSNull null];
-    id ff_dylibs = [NSNull null];
+    id ff_cofo02 = [NSNull null], ff_dbg = [NSNull null], ff_dylibs = [NSNull null];
     Class ffm14 = objc_getClass("FFMClassOneFour");
     if (ffm14) {
         id inst = [[ffm14 alloc] init];
@@ -449,11 +580,8 @@ static void invoke_app_sdk_checks(void) {
 
     NSString *ff_bb = @"";
     Class ffCls = objc_getClass("FraudForce");
-    if (ffCls) {
-        ff_bb = [ffCls performSelector:@selector(blackbox)] ?: @"";
-    }
+    if (ffCls) ff_bb = [ffCls performSelector:@selector(blackbox)] ?: @"";
 
-    // 3. TMXProfiling direct proxy helper (0x7d960) + live profileDeviceUsing:
     NSString *tmx_spx = @"";
     if (tmx_base) {
         NSString *(*fn_spx)(void) = (NSString *(*)(void))(tmx_base + 0x7d960);
@@ -508,6 +636,8 @@ static void wmprobe_init(void) {
         g_MSHook((void *)fopen, (void *)hook_fopen, (void **)&orig_fopen);
         g_MSHook((void *)bind, (void *)hook_bind, (void **)&orig_bind);
         g_MSHook((void *)sysctl, (void *)hook_sysctl, (void **)&orig_sysctl);
+        g_MSHook((void *)sysctlbyname, (void *)hook_sysctlbyname, (void **)&orig_sysctlbyname);
+        g_MSHook((void *)uname, (void *)hook_uname, (void **)&orig_uname);
         g_MSHook((void *)getifaddrs, (void *)hook_getifaddrs, (void **)&orig_getifaddrs);
 
         void *cfp = dlsym(RTLD_DEFAULT, "CFNetworkCopySystemProxySettings");
@@ -530,6 +660,8 @@ static void wmprobe_init(void) {
     if (sessCls) {
         Method m1 = class_getInstanceMethod(sessCls, @selector(dataTaskWithRequest:));
         if (m1) orig_dataTask = (id (*)(id, SEL, NSURLRequest *))method_setImplementation(m1, (IMP)hook_dataTask);
+        Method m1u = class_getInstanceMethod(sessCls, @selector(dataTaskWithURL:));
+        if (m1u) orig_dataTaskURL = (id (*)(id, SEL, NSURL *))method_setImplementation(m1u, (IMP)hook_dataTaskURL);
         Method m2 = class_getInstanceMethod(sessCls, @selector(dataTaskWithRequest:completionHandler:));
         if (m2) orig_dataTaskCH = (id (*)(id, SEL, NSURLRequest *, id))method_setImplementation(m2, (IMP)hook_dataTaskCH);
         Method m3 = class_getInstanceMethod(sessCls, @selector(uploadTaskWithRequest:fromData:));
@@ -542,6 +674,18 @@ static void wmprobe_init(void) {
     if (appCls) {
         Method me = class_getInstanceMethod(appCls, @selector(sendEvent:));
         if (me) orig_sendEvent = (void (*)(id, SEL, UIEvent *))method_setImplementation(me, (IMP)hook_sendEvent);
+    }
+
+    Class cmCls = objc_getClass("CMMotionManager");
+    if (cmCls) {
+        Method mdm = class_getInstanceMethod(cmCls, @selector(startDeviceMotionUpdatesToQueue:withHandler:));
+        if (mdm) orig_startDM = (void (*)(id, SEL, NSOperationQueue *, CMDeviceMotionHandler))method_setImplementation(mdm, (IMP)hook_startDM);
+    }
+
+    Class wkCls = objc_getClass("WKWebView");
+    if (wkCls) {
+        Method mw = class_getInstanceMethod(wkCls, @selector(loadRequest:));
+        if (mw) orig_wk_load = (id (*)(id, SEL, NSURLRequest *))method_setImplementation(mw, (IMP)hook_wk_load);
     }
 
     Class ffCls = objc_getClass("FraudForce");
