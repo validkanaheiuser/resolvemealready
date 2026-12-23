@@ -470,8 +470,6 @@ static void wmprobe_init(void) {
         g_MSHook((void *)bind, (void *)hook_bind, (void **)&orig_bind);
         g_MSHook((void *)sysctl, (void *)hook_sysctl, (void **)&orig_sysctl);
         g_MSHook((void *)getifaddrs, (void *)hook_getifaddrs, (void **)&orig_getifaddrs);
-        g_MSHook((void *)CC_SHA1, (void *)hook_CC_SHA1, (void **)&orig_CC_SHA1);
-        g_MSHook((void *)CC_SHA256, (void *)hook_CC_SHA256, (void **)&orig_CC_SHA256);
 
         void *cfp = dlsym(RTLD_DEFAULT, "CFNetworkCopySystemProxySettings");
         if (cfp) g_MSHook(cfp, (void *)hook_CFNetworkCopySystemProxySettings, (void **)&orig_CFNetworkCopySystemProxySettings);
