@@ -3,8 +3,6 @@
 #import <CoreMotion/CoreMotion.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <mach-o/dyld.h>
-#import <mach-o/loader.h>
-#import <mach-o/getsect.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <sys/stat.h>
@@ -12,8 +10,6 @@
 #import <sys/sysctl.h>
 #import <netinet/in.h>
 #import <ifaddrs.h>
-#import <net/if.h>
-#import <arpa/inet.h>
 #import <unistd.h>
 #import <fcntl.h>
 #import <string.h>
@@ -80,7 +76,13 @@ static bool is_jb_path(const char *p) {
     return false;
 }
 
-// --- Passive C-level probes ---
+static NSString *hex_bytes(const unsigned char *buf, size_t len) {
+    NSMutableString *s = [NSMutableString stringWithCapacity:len * 2];
+    for (size_t i = 0; i < len; i++) [s appendFormat:@"%02x", buf[i]];
+    return s;
+}
+
+// --- Passive C-level observers (only log when app or SDKs actually call them) ---
 static int (*orig_stat)(const char *, struct stat *) = NULL;
 static int hook_stat(const char *path, struct stat *st) {
     int r = orig_stat(path, st);
@@ -207,6 +209,7 @@ static int hook_getifaddrs(struct ifaddrs **ifap) {
     return r;
 }
 
+// --- Observe Proxy & VPN checks actually called by the app / SDKs ---
 static CFDictionaryRef (*orig_CFNetworkCopySystemProxySettings)(void) = NULL;
 static CFDictionaryRef hook_CFNetworkCopySystemProxySettings(void) {
     CFDictionaryRef d = orig_CFNetworkCopySystemProxySettings();
@@ -215,7 +218,7 @@ static CFDictionaryRef hook_CFNetworkCopySystemProxySettings(void) {
         const char *c = caller_image(__builtin_return_address(0));
         if (is_sdk_or_app_caller(c)) {
             NSDictionary *nsd = (__bridge NSDictionary *)d;
-            probe_log(@"sys_proxy_read", @{
+            probe_log(@"sdk_proxy_check", @{
                 @"fn": @"CFNetworkCopySystemProxySettings",
                 @"caller": @(c),
                 @"HTTPEnable": nsd[@"HTTPEnable"] ?: @(0),
@@ -227,6 +230,104 @@ static CFDictionaryRef hook_CFNetworkCopySystemProxySettings(void) {
         g_in_probe = 0;
     }
     return d;
+}
+
+static CFArrayRef (*orig_CFNetworkCopyProxiesForURL)(CFURLRef, CFDictionaryRef) = NULL;
+static CFArrayRef hook_CFNetworkCopyProxiesForURL(CFURLRef url, CFDictionaryRef settings) {
+    CFArrayRef arr = orig_CFNetworkCopyProxiesForURL(url, settings);
+    if (!g_in_probe) {
+        g_in_probe = 1;
+        const char *c = caller_image(__builtin_return_address(0));
+        if (is_sdk_or_app_caller(c)) {
+            NSArray *nsa = (__bridge NSArray *)arr;
+            probe_log(@"sdk_proxy_check", @{
+                @"fn": @"CFNetworkCopyProxiesForURL",
+                @"caller": @(c),
+                @"url": url ? [(__bridge NSURL *)url absoluteString] : @"",
+                @"proxies": nsa ?: @[]
+            });
+        }
+        g_in_probe = 0;
+    }
+    return arr;
+}
+
+static CFDictionaryRef (*orig_SCDynamicStoreCopyProxies)(void *) = NULL;
+static CFDictionaryRef hook_SCDynamicStoreCopyProxies(void *store) {
+    CFDictionaryRef d = orig_SCDynamicStoreCopyProxies(store);
+    if (!g_in_probe) {
+        g_in_probe = 1;
+        const char *c = caller_image(__builtin_return_address(0));
+        if (is_sdk_or_app_caller(c)) {
+            NSDictionary *nsd = (__bridge NSDictionary *)d;
+            probe_log(@"sdk_proxy_check", @{
+                @"fn": @"SCDynamicStoreCopyProxies",
+                @"caller": @(c),
+                @"HTTPEnable": nsd[@"HTTPEnable"] ?: @(0),
+                @"HTTPProxy": nsd[@"HTTPProxy"] ?: @"",
+                @"HTTPPort": nsd[@"HTTPPort"] ?: @(0)
+            });
+        }
+        g_in_probe = 0;
+    }
+    return d;
+}
+
+static bool (*orig_nw_path_uses_interface_type)(void *, int) = NULL;
+static bool hook_nw_path_uses_interface_type(void *path, int type) {
+    bool r = orig_nw_path_uses_interface_type(path, type);
+    if (!g_in_probe) {
+        g_in_probe = 1;
+        const char *c = caller_image(__builtin_return_address(0));
+        if (is_sdk_or_app_caller(c)) {
+            probe_log(@"sdk_nw_iface_check", @{
+                @"caller": @(c),
+                @"iface_type": @(type),
+                @"result": @(r)
+            });
+        }
+        g_in_probe = 0;
+    }
+    return r;
+}
+
+// --- Observe exact SHA-1 / SHA-256 hashes computed by TMX / app on large __TEXT buffers ---
+static unsigned char *(*orig_CC_SHA1)(const void *, CC_LONG, unsigned char *) = NULL;
+static unsigned char *hook_CC_SHA1(const void *data, CC_LONG len, unsigned char *md) {
+    unsigned char *r = orig_CC_SHA1(data, len, md);
+    if (!g_in_probe && len >= 32768 && md) {
+        g_in_probe = 1;
+        const char *c = caller_image(__builtin_return_address(0));
+        if (is_sdk_or_app_caller(c)) {
+            probe_log(@"sdk_code_hash", @{
+                @"alg": @"SHA1",
+                @"len": @(len),
+                @"digest": hex_bytes(md, CC_SHA1_DIGEST_LENGTH),
+                @"caller": @(c)
+            });
+        }
+        g_in_probe = 0;
+    }
+    return r;
+}
+
+static unsigned char *(*orig_CC_SHA256)(const void *, CC_LONG, unsigned char *) = NULL;
+static unsigned char *hook_CC_SHA256(const void *data, CC_LONG len, unsigned char *md) {
+    unsigned char *r = orig_CC_SHA256(data, len, md);
+    if (!g_in_probe && len >= 32768 && md) {
+        g_in_probe = 1;
+        const char *c = caller_image(__builtin_return_address(0));
+        if (is_sdk_or_app_caller(c)) {
+            probe_log(@"sdk_code_hash", @{
+                @"alg": @"SHA256",
+                @"len": @(len),
+                @"digest": hex_bytes(md, CC_SHA256_DIGEST_LENGTH),
+                @"caller": @(c)
+            });
+        }
+        g_in_probe = 0;
+    }
+    return r;
 }
 
 // --- NSFileManager passive JB path observer ---
@@ -350,81 +451,6 @@ static id hook_tmx_profile(id self, SEL _cmd, NSDictionary *opts, id cb) {
     return orig_tmx_profile(self, _cmd, opts, cb);
 }
 
-// --- Measure __TEXT.__text SHA-256 + ElleKit trampoline count in memory ---
-static NSDictionary *inspect_text_section(const struct mach_header_64 *hdr) {
-    if (!hdr || hdr->magic != MH_MAGIC_64) return @{};
-    unsigned long secSize = 0;
-    uint8_t *secPtr = getsectiondata(hdr, "__TEXT", "__text", &secSize);
-    if (!secPtr || secSize == 0) return @{};
-
-    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(secPtr, (CC_LONG)secSize, digest);
-    NSMutableString *hex = [NSMutableString stringWithCapacity:64];
-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
-        [hex appendFormat:@"%02x", digest[i]];
-    }
-
-    // Scan for ElleKit/Substrate ARM64 trampoline: ldr x16, #8 (0x58000050) + br x16 (0xd61f0200)
-    int trampolines = 0;
-    const uint32_t *insns = (const uint32_t *)secPtr;
-    unsigned long nInsns = secSize / 4;
-    for (unsigned long i = 0; i + 1 < nInsns; i++) {
-        if (insns[i] == 0x58000050u && insns[i + 1] == 0xd61f0200u) {
-            trampolines++;
-        }
-    }
-    return @{
-        @"size": @(secSize),
-        @"sha256": hex,
-        @"ellekit_trampolines": @(trampolines)
-    };
-}
-
-static void check_dyld_and_detectors(NSString *stage) {
-    g_in_probe = 1;
-    uint32_t cnt = _dyld_image_count();
-    NSMutableArray *hits = [NSMutableArray array];
-    NSMutableDictionary *textHashes = [NSMutableDictionary dictionary];
-    id pxRes = [NSNull null];
-
-    for (uint32_t i = 0; i < cnt; i++) {
-        const char *nm = _dyld_get_image_name(i);
-        if (!nm) continue;
-        if (is_jb_path(nm)) {
-            [hits addObject:@(nm)];
-        }
-        const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(i);
-        if (strstr(nm, "/Walmart.app/Walmart") && !strstr(nm, ".framework")) {
-            textHashes[@"Walmart"] = inspect_text_section(hdr);
-        } else if (strstr(nm, "TMXProfiling.framework/TMXProfiling")) {
-            textHashes[@"TMXProfiling"] = inspect_text_section(hdr);
-        } else if (strstr(nm, "TMXBehavioSec.framework/TMXBehavioSec")) {
-            textHashes[@"TMXBehavioSec"] = inspect_text_section(hdr);
-        } else if (strstr(nm, "FraudForce.framework/FraudForce")) {
-            textHashes[@"FraudForce"] = inspect_text_section(hdr);
-        } else if (strstr(nm, "PerimeterX_SDK.framework/PerimeterX_SDK")) {
-            textHashes[@"PerimeterX_SDK"] = inspect_text_section(hdr);
-            if (hdr) {
-                int (*px_jb)(void) = (int (*)(void))((uintptr_t)hdr + 0x5a1dc);
-                pxRes = @(px_jb());
-            }
-        }
-    }
-    NSDictionary *proxyDict = nil;
-    if (orig_CFNetworkCopySystemProxySettings) {
-        proxyDict = (__bridge_transfer NSDictionary *)orig_CFNetworkCopySystemProxySettings();
-    }
-    probe_log(@"env_snapshot", @{
-        @"stage": stage,
-        @"dyld_visible_count": @(cnt),
-        @"dyld_jb_hits": hits,
-        @"px_0x5a1dc_ret": pxRes,
-        @"text_integrity": textHashes,
-        @"system_proxy": proxyDict ?: @{}
-    });
-    g_in_probe = 0;
-}
-
 __attribute__((constructor))
 static void wmprobe_init(void) {
     probe_log(@"init", @{@"pid": @(getpid()), @"tmp": NSTemporaryDirectory() ?: @""});
@@ -444,8 +470,17 @@ static void wmprobe_init(void) {
         g_MSHook((void *)bind, (void *)hook_bind, (void **)&orig_bind);
         g_MSHook((void *)sysctl, (void *)hook_sysctl, (void **)&orig_sysctl);
         g_MSHook((void *)getifaddrs, (void *)hook_getifaddrs, (void **)&orig_getifaddrs);
+        g_MSHook((void *)CC_SHA1, (void *)hook_CC_SHA1, (void **)&orig_CC_SHA1);
+        g_MSHook((void *)CC_SHA256, (void *)hook_CC_SHA256, (void **)&orig_CC_SHA256);
+
         void *cfp = dlsym(RTLD_DEFAULT, "CFNetworkCopySystemProxySettings");
         if (cfp) g_MSHook(cfp, (void *)hook_CFNetworkCopySystemProxySettings, (void **)&orig_CFNetworkCopySystemProxySettings);
+        void *cfpu = dlsym(RTLD_DEFAULT, "CFNetworkCopyProxiesForURL");
+        if (cfpu) g_MSHook(cfpu, (void *)hook_CFNetworkCopyProxiesForURL, (void **)&orig_CFNetworkCopyProxiesForURL);
+        void *scdp = dlsym(RTLD_DEFAULT, "SCDynamicStoreCopyProxies");
+        if (scdp) g_MSHook(scdp, (void *)hook_SCDynamicStoreCopyProxies, (void **)&orig_SCDynamicStoreCopyProxies);
+        void *nwit = dlsym(RTLD_DEFAULT, "nw_path_uses_interface_type");
+        if (nwit) g_MSHook(nwit, (void *)hook_nw_path_uses_interface_type, (void **)&orig_nw_path_uses_interface_type);
     }
 
     Class fmCls = objc_getClass("NSFileManager");
@@ -497,13 +532,4 @@ static void wmprobe_init(void) {
         UITextView *tv = n.object;
         probe_log(@"text_input", @{@"cls": @"UITextView", @"len": @(tv.text.length)});
     }];
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        check_dyld_and_detectors(@"t+3s");
-        Class ff = objc_getClass("FraudForce");
-        if (ff) {
-            NSString *bb = [ff performSelector:@selector(blackbox)];
-            probe_log(@"fraudforce_blackbox_t3s", @{@"len": @(bb.length), @"prefix": bb.length > 24 ? [bb substringToIndex:24] : (bb ?: @""), @"value": bb ?: @""});
-        }
-    });
 }
