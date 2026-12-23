@@ -567,42 +567,6 @@ static void invoke_app_sdk_checks(NSString *tag) {
         if (r) tmx_spx = r;
     }
 
-    // Proxy readback via CFNetwork & SCDynamicStore
-    NSDictionary *cfProxy = CFBridgingRelease(CFNetworkCopySystemProxySettings()) ?: @{};
-    typedef CFDictionaryRef (*sc_proxies_fn)(void *);
-    sc_proxies_fn fn_sc_proxies = (sc_proxies_fn)dlsym(RTLD_DEFAULT, "SCDynamicStoreCopyProxies");
-    NSDictionary *scProxy = fn_sc_proxies ? (CFBridgingRelease(fn_sc_proxies(NULL)) ?: @{}) : @{};
-
-    // Network type readback (Reachability + CTTelephonyNetworkInfo + getifaddrs)
-    uint32_t reachFlags = 0;
-    SCNetworkReachabilityRef rref = SCNetworkReachabilityCreateWithName(NULL, "www.walmart.com");
-    if (rref) {
-        SCNetworkReachabilityGetFlags(rref, &reachFlags);
-        CFRelease(rref);
-    }
-    BOOL isWWAN = (reachFlags & kSCNetworkReachabilityFlagsIsWWAN) != 0;
-
-    NSDictionary *ratDict = @{};
-    NSString *dataSid = @"";
-    @try {
-        CTTelephonyNetworkInfo *tni = [[CTTelephonyNetworkInfo alloc] init];
-        ratDict = tni.serviceCurrentRadioAccessTechnology ?: @{};
-        if (@available(iOS 13.0, *)) {
-            dataSid = tni.dataServiceIdentifier ?: @"";
-        }
-    } @catch (NSException *e) {}
-
-    NSMutableArray *ifaces = [NSMutableArray array];
-    struct ifaddrs *ifap = NULL;
-    if (getifaddrs(&ifap) == 0 && ifap) {
-        NSMutableSet *seen = [NSMutableSet set];
-        for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
-            if (ifa->ifa_name) [seen addObject:@(ifa->ifa_name)];
-        }
-        [ifaces addObjectsFromArray:[seen allObjects]];
-        freeifaddrs(ifap);
-    }
-
     BOOL tmx_triggered = NO;
     Class tmxCls = objc_getClass("TMXProfiling");
     if (tmxCls && [tmxCls respondsToSelector:@selector(sharedInstance)]) {
@@ -642,14 +606,6 @@ static void invoke_app_sdk_checks(NSString *tag) {
         @"ff_blackbox_len": @(ff_bb.length),
         @"ff_blackbox_prefix": ff_bb.length > 24 ? [ff_bb substringToIndex:24] : ff_bb,
         @"tmx_spx_7d960": tmx_spx,
-        @"cf_proxy_http_enable": cfProxy[@"HTTPEnable"] ?: @(0),
-        @"cf_proxy_https_enable": cfProxy[@"HTTPSEnable"] ?: @(0),
-        @"sc_proxy_http_enable": scProxy[@"HTTPEnable"] ?: @(0),
-        @"net_reach_flags": @(reachFlags),
-        @"net_is_wwan": @(isWWAN),
-        @"net_ct_rat": ratDict,
-        @"net_ct_data_sid": dataSid,
-        @"net_ifaces": ifaces,
         @"tmx_profile_triggered": @(tmx_triggered)
     });
 }
