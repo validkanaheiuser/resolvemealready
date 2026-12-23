@@ -504,14 +504,20 @@ static id hook_tmx_profile(id self, SEL _cmd, NSDictionary *opts, id cb) {
 // --- Directly invoke the app's own SDK & system checks (Source of Truth) ---
 static void invoke_app_sdk_checks(NSString *tag) {
     uintptr_t wm_base = 0, px_base = 0, ff_base = 0, tmx_base = 0, bbs_base = 0;
+    NSMutableArray *wm_imgs = [NSMutableArray array];
     uint32_t cnt = _dyld_image_count();
     for (uint32_t i = 0; i < cnt; i++) {
         const char *nm = _dyld_get_image_name(i);
         if (!nm) continue;
         const struct mach_header *hdr = _dyld_get_image_header(i);
         size_t nlen = strlen(nm);
-        if (nlen >= 8 && strcmp(nm + nlen - 8, "/Walmart") == 0) wm_base = (uintptr_t)hdr;
-        else if (strstr(nm, "PerimeterX")) px_base = (uintptr_t)hdr;
+        if (strstr(nm, "wm") || strstr(nm, "Walmart")) {
+            [wm_imgs addObject:[NSString stringWithFormat:@"%u:%s(ft=%u)", i, nm, hdr ? hdr->filetype : 0]];
+        }
+        if ((hdr && hdr->filetype == MH_EXECUTE) || (nlen >= 8 && strcmp(nm + nlen - 8, "/Walmart") == 0)) {
+            if (!wm_base) wm_base = (uintptr_t)hdr;
+        }
+        if (strstr(nm, "PerimeterX")) px_base = (uintptr_t)hdr;
         else if (strstr(nm, "FraudForce.framework/FraudForce")) ff_base = (uintptr_t)hdr;
         else if (strstr(nm, "TMXProfiling.framework/TMXProfiling")) tmx_base = (uintptr_t)hdr;
         else if (strstr(nm, "TMXBehavioSec")) bbs_base = (uintptr_t)hdr;
@@ -613,6 +619,7 @@ static void invoke_app_sdk_checks(NSString *tag) {
 
     probe_log(@"direct_sdk_results", @{
         @"tag": tag ?: @"",
+        @"wm_imgs": wm_imgs,
         @"wm_base": @(wm_base),
         @"px_base": @(px_base),
         @"ff_base": @(ff_base),
