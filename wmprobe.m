@@ -48,7 +48,6 @@ static void probe_log(NSString *kind, NSDictionary *data) {
     pthread_mutex_unlock(&g_log_lock);
 }
 
-static const char *(*orig_dladdr_caller_safe)(const void *, Dl_info *) = NULL;
 static int (*orig_dladdr)(const void *, Dl_info *) = NULL;
 
 static const char *caller_image(void *ra) {
