@@ -503,13 +503,14 @@ static id hook_tmx_profile(id self, SEL _cmd, NSDictionary *opts, id cb) {
 
 // --- Directly invoke the app's own SDK & system checks (Source of Truth) ---
 static void invoke_app_sdk_checks(NSString *tag) {
-    uintptr_t wm_base = 0, px_base = 0, ff_base = 0, tmx_base = 0, bbs_base = 0;
+    uintptr_t wm_base = (uintptr_t)_dyld_get_image_header(0);
+    uintptr_t px_base = 0, ff_base = 0, tmx_base = 0, bbs_base = 0;
     uint32_t cnt = _dyld_image_count();
     for (uint32_t i = 0; i < cnt; i++) {
         const char *nm = _dyld_get_image_name(i);
         if (!nm) continue;
         const struct mach_header *hdr = _dyld_get_image_header(i);
-        if (hdr && hdr->filetype == MH_EXECUTE) wm_base = (uintptr_t)hdr;
+        if (strstr(nm, "Walmart.app/Walmart")) wm_base = (uintptr_t)hdr;
         if (strstr(nm, "PerimeterX")) px_base = (uintptr_t)hdr;
         else if (strstr(nm, "FraudForce.framework/FraudForce")) ff_base = (uintptr_t)hdr;
         else if (strstr(nm, "TMXProfiling.framework/TMXProfiling")) tmx_base = (uintptr_t)hdr;
