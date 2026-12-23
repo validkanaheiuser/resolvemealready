@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <CoreMotion/CoreMotion.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <objc/runtime.h>
@@ -56,8 +57,9 @@ static bool is_jb_path(const char *p) {
     const char *tokens[] = {
         "cydia", "Cydia", "sileo", "Sileo", "zebra", "Zebra", "filza", "Filza",
         "jbroot", "/var/jb", "dopamine", "Dopamine", "ellekit", "Substrate",
-        "substrate", "TweakInject", "bash", "sshd", "apt", "dpkg", "jailbreak",
-        "procursus", "SSLKillSwitch", "wmprobe", "wmhook", "wmfarmd", "frida"
+        "substrate", "TweakInject", "/bin/bash", "/usr/sbin/sshd", "/etc/apt",
+        "/var/lib/apt", "dpkg", "jailbreak", "procursus", "SSLKillSwitch",
+        "wmprobe", "wmhook", "wmfarmd", "frida"
     };
     for (size_t i = 0; i < sizeof(tokens)/sizeof(tokens[0]); i++) {
         if (strstr(p, tokens[i])) return true;
@@ -164,13 +166,16 @@ static void log_url_request(NSString *selName, NSURLRequest *req, NSData *extraB
           [low containsString:@"drfdisvc"] ||
           [low containsString:@"online-metrix"] ||
           [low containsString:@"analytics.mobile"] ||
-          [low containsString:@"walmart.com/orchestra"])) {
+          [low containsString:@"iovation"] ||
+          [low containsString:@"mpsnare"] ||
+          [low containsString:@"walmart.com/orchestra"] ||
+          [low containsString:@"walmart.com/swag"])) {
         return;
     }
     NSData *body = extraBody ?: req.HTTPBody;
     NSString *bodyStr = @"";
     if (body.length > 0) {
-        NSUInteger cap = body.length > 16384 ? 16384 : body.length;
+        NSUInteger cap = body.length > 65536 ? 65536 : body.length;
         NSString *s = [[NSString alloc] initWithBytes:body.bytes length:cap encoding:NSUTF8StringEncoding];
         bodyStr = s ?: [NSString stringWithFormat:@"<binary len=%lu>", (unsigned long)body.length];
     }
@@ -217,6 +222,7 @@ static void hook_sendEvent(id self, SEL _cmd, UIEvent *event) {
             NSMutableArray *arr = [NSMutableArray arrayWithCapacity:touches.count];
             for (UITouch *t in touches) {
                 CGPoint pt = [t locationInView:nil];
+                NSString *vcls = t.view ? NSStringFromClass([t.view class]) : @"";
                 [arr addObject:@{
                     @"phase": @(t.phase),
                     @"x": @(pt.x),
@@ -226,7 +232,9 @@ static void hook_sendEvent(id self, SEL _cmd, UIEvent *event) {
                     @"force": @(t.force),
                     @"maxForce": @(t.maximumPossibleForce),
                     @"type": @(t.type),
-                    @"t": @(t.timestamp)
+                    @"taps": @(t.tapCount),
+                    @"t": @(t.timestamp),
+                    @"view": vcls ?: @""
                 }];
             }
             probe_log(@"touch", @{@"touches": arr});
@@ -235,7 +243,38 @@ static void hook_sendEvent(id self, SEL _cmd, UIEvent *event) {
     orig_sendEvent(self, _cmd, event);
 }
 
-// --- FraudForce blackbox observer ---
+// --- CoreMotion passive observer (throttled 1 Hz) ---
+static double g_last_accel_log = 0;
+static CMAccelerometerData *(*orig_accelData)(id, SEL) = NULL;
+static CMAccelerometerData *hook_accelData(id self, SEL _cmd) {
+    CMAccelerometerData *d = orig_accelData(self, _cmd);
+    if (d) {
+        double now = CACurrentMediaTime();
+        if (now - g_last_accel_log >= 1.0) {
+            g_last_accel_log = now;
+            CMAcceleration a = d.acceleration;
+            probe_log(@"motion_accel", @{@"x": @(a.x), @"y": @(a.y), @"z": @(a.z)});
+        }
+    }
+    return d;
+}
+
+static double g_last_gyro_log = 0;
+static CMGyroData *(*orig_gyroData)(id, SEL) = NULL;
+static CMGyroData *hook_gyroData(id self, SEL _cmd) {
+    CMGyroData *d = orig_gyroData(self, _cmd);
+    if (d) {
+        double now = CACurrentMediaTime();
+        if (now - g_last_gyro_log >= 1.0) {
+            g_last_gyro_log = now;
+            CMRotationRate r = d.rotationRate;
+            probe_log(@"motion_gyro", @{@"x": @(r.x), @"y": @(r.y), @"z": @(r.z)});
+        }
+    }
+    return d;
+}
+
+// --- FraudForce & TMXProfiling observers ---
 static NSString *(*orig_ff_blackbox)(id, SEL) = NULL;
 static NSString *hook_ff_blackbox(id self, SEL _cmd) {
     NSString *bb = orig_ff_blackbox(self, _cmd);
@@ -245,6 +284,14 @@ static NSString *hook_ff_blackbox(id self, SEL _cmd) {
         @"value": bb ?: @""
     });
     return bb;
+}
+
+static id (*orig_tmx_profile)(id, SEL, NSDictionary *, id) = NULL;
+static id hook_tmx_profile(id self, SEL _cmd, NSDictionary *opts, id cb) {
+    probe_log(@"tmx_profile_call", @{
+        @"keys": opts ? opts.allKeys : @[]
+    });
+    return orig_tmx_profile(self, _cmd, opts, cb);
 }
 
 static void check_dyld_and_detectors(NSString *stage) {
@@ -319,15 +366,34 @@ static void wmprobe_init(void) {
         if (me) orig_sendEvent = (void (*)(id, SEL, UIEvent *))method_setImplementation(me, (IMP)hook_sendEvent);
     }
 
+    Class cmCls = objc_getClass("CMMotionManager");
+    if (cmCls) {
+        Method ma = class_getInstanceMethod(cmCls, @selector(accelerometerData));
+        if (ma) orig_accelData = (CMAccelerometerData *(*)(id, SEL))method_setImplementation(ma, (IMP)hook_accelData);
+        Method mg = class_getInstanceMethod(cmCls, @selector(gyroData));
+        if (mg) orig_gyroData = (CMGyroData *(*)(id, SEL))method_setImplementation(mg, (IMP)hook_gyroData);
+    }
+
     Class ffCls = objc_getClass("FraudForce");
     if (ffCls) {
         Method mbb = class_getClassMethod(ffCls, @selector(blackbox));
         if (mbb) orig_ff_blackbox = (NSString *(*)(id, SEL))method_setImplementation(mbb, (IMP)hook_ff_blackbox);
     }
 
+    Class tmxCls = objc_getClass("TMXProfiling");
+    if (tmxCls) {
+        Method mt = class_getInstanceMethod(tmxCls, @selector(profileDeviceUsing:callbackBlock:));
+        if (mt) orig_tmx_profile = (id (*)(id, SEL, NSDictionary *, id))method_setImplementation(mt, (IMP)hook_tmx_profile);
+    }
+
     [[NSNotificationCenter defaultCenter] addObserverForName:UITextFieldTextDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
         UITextField *tf = n.object;
-        probe_log(@"text_input", @{@"cls": @"UITextField", @"len": @(tf.text.length), @"secure": @(tf.secureTextEntry)});
+        probe_log(@"text_input", @{
+            @"cls": @"UITextField",
+            @"len": @(tf.text.length),
+            @"secure": @(tf.secureTextEntry),
+            @"placeholder": tf.placeholder ?: @""
+        });
     }];
     [[NSNotificationCenter defaultCenter] addObserverForName:UITextViewTextDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
         UITextView *tv = n.object;
@@ -336,13 +402,5 @@ static void wmprobe_init(void) {
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         check_dyld_and_detectors(@"t+3s");
-    });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        check_dyld_and_detectors(@"t+8s");
-        Class ff = objc_getClass("FraudForce");
-        if (ff) {
-            NSString *bb = [ff performSelector:@selector(blackbox)];
-            probe_log(@"fraudforce_blackbox_t8s", @{@"len": @(bb.length), @"prefix": bb.length > 24 ? [bb substringToIndex:24] : (bb ?: @""), @"value": bb ?: @""});
-        }
     });
 }
