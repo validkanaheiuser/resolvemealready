@@ -562,7 +562,9 @@ static void invoke_app_sdk_checks(NSString *tag) {
 
     // Proxy readback via CFNetwork & SCDynamicStore
     NSDictionary *cfProxy = CFBridgingRelease(CFNetworkCopySystemProxySettings()) ?: @{};
-    NSDictionary *scProxy = CFBridgingRelease(SCDynamicStoreCopyProxies(NULL)) ?: @{};
+    typedef CFDictionaryRef (*sc_proxies_fn)(void *);
+    sc_proxies_fn fn_sc_proxies = (sc_proxies_fn)dlsym(RTLD_DEFAULT, "SCDynamicStoreCopyProxies");
+    NSDictionary *scProxy = fn_sc_proxies ? (CFBridgingRelease(fn_sc_proxies(NULL)) ?: @{}) : @{};
 
     // Network type readback (Reachability + CTTelephonyNetworkInfo + getifaddrs)
     uint32_t reachFlags = 0;
