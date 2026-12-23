@@ -646,8 +646,47 @@ static void invoke_app_sdk_checks(NSString *tag) {
     });
 }
 
+static void springboard_auto_unlock_loop(void) {
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), (uint64_t)(3 * NSEC_PER_SEC), (uint64_t)(0.5 * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(timer, ^{
+        typedef id (*get_cls_fn)(const char *);
+        typedef SEL (*reg_sel_fn)(const char *);
+        get_cls_fn p_getClass = (get_cls_fn)dlsym(RTLD_DEFAULT, "objc_getClass");
+        reg_sel_fn p_regSel = (reg_sel_fn)dlsym(RTLD_DEFAULT, "sel_registerName");
+        void *p_msgSend = dlsym(RTLD_DEFAULT, "objc_msgSend");
+        if (!p_getClass || !p_regSel || !p_msgSend) return;
+
+        id lsCls = p_getClass("SBLockScreenManager");
+        if (!lsCls) return;
+        id lsMgr = ((id (*)(id, SEL))p_msgSend)(lsCls, p_regSel("sharedInstanceIfExists"));
+        if (!lsMgr) return;
+        BOOL locked = ((BOOL (*)(id, SEL))p_msgSend)(lsMgr, p_regSel("isUILocked"));
+        if (!locked) return;
+
+        id uiCls = p_getClass("SBUIController");
+        if (uiCls) {
+            id uiCtrl = ((id (*)(id, SEL))p_msgSend)(uiCls, p_regSel("sharedInstanceIfExists"));
+            if (uiCtrl) {
+                ((void (*)(id, SEL))p_msgSend)(uiCtrl, p_regSel("handleHomeButtonSinglePressUp"));
+            }
+        }
+        ((BOOL (*)(id, SEL, int, id))p_msgSend)(lsMgr, p_regSel("unlockUIFromSource:withOptions:"), 17, nil);
+    });
+    dispatch_resume(timer);
+    // keep timer alive
+    static dispatch_source_t s_keep;
+    s_keep = timer;
+}
+
 __attribute__((constructor))
 static void wmprobe_init(void) {
+    const char *prog = getprogname();
+    if (prog && strcmp(prog, "SpringBoard") == 0) {
+        springboard_auto_unlock_loop();
+        return;
+    }
+
     probe_log(@"init", @{@"pid": @(getpid()), @"tmp": NSTemporaryDirectory() ?: @""});
 
     void *ms = dlsym(RTLD_DEFAULT, "MSHookFunction");
