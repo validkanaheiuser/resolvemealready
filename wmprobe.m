@@ -76,13 +76,7 @@ static bool is_jb_path(const char *p) {
     return false;
 }
 
-static NSString *hex_bytes(const unsigned char *buf, size_t len) {
-    NSMutableString *s = [NSMutableString stringWithCapacity:len * 2];
-    for (size_t i = 0; i < len; i++) [s appendFormat:@"%02x", buf[i]];
-    return s;
-}
-
-// --- Passive C-level observers (only log when app or SDKs actually call them) ---
+// --- Passive C-level observers ---
 static int (*orig_stat)(const char *, struct stat *) = NULL;
 static int hook_stat(const char *path, struct stat *st) {
     int r = orig_stat(path, st);
@@ -209,7 +203,6 @@ static int hook_getifaddrs(struct ifaddrs **ifap) {
     return r;
 }
 
-// --- Observe Proxy & VPN checks actually called by the app / SDKs ---
 static CFDictionaryRef (*orig_CFNetworkCopySystemProxySettings)(void) = NULL;
 static CFDictionaryRef hook_CFNetworkCopySystemProxySettings(void) {
     CFDictionaryRef d = orig_CFNetworkCopySystemProxySettings();
@@ -284,45 +277,6 @@ static bool hook_nw_path_uses_interface_type(void *path, int type) {
                 @"caller": @(c),
                 @"iface_type": @(type),
                 @"result": @(r)
-            });
-        }
-        g_in_probe = 0;
-    }
-    return r;
-}
-
-// --- Observe exact SHA-1 / SHA-256 hashes computed by TMX / app on large __TEXT buffers ---
-static unsigned char *(*orig_CC_SHA1)(const void *, CC_LONG, unsigned char *) = NULL;
-static unsigned char *hook_CC_SHA1(const void *data, CC_LONG len, unsigned char *md) {
-    unsigned char *r = orig_CC_SHA1(data, len, md);
-    if (!g_in_probe && len >= 32768 && md) {
-        g_in_probe = 1;
-        const char *c = caller_image(__builtin_return_address(0));
-        if (is_sdk_or_app_caller(c)) {
-            probe_log(@"sdk_code_hash", @{
-                @"alg": @"SHA1",
-                @"len": @(len),
-                @"digest": hex_bytes(md, CC_SHA1_DIGEST_LENGTH),
-                @"caller": @(c)
-            });
-        }
-        g_in_probe = 0;
-    }
-    return r;
-}
-
-static unsigned char *(*orig_CC_SHA256)(const void *, CC_LONG, unsigned char *) = NULL;
-static unsigned char *hook_CC_SHA256(const void *data, CC_LONG len, unsigned char *md) {
-    unsigned char *r = orig_CC_SHA256(data, len, md);
-    if (!g_in_probe && len >= 32768 && md) {
-        g_in_probe = 1;
-        const char *c = caller_image(__builtin_return_address(0));
-        if (is_sdk_or_app_caller(c)) {
-            probe_log(@"sdk_code_hash", @{
-                @"alg": @"SHA256",
-                @"len": @(len),
-                @"digest": hex_bytes(md, CC_SHA256_DIGEST_LENGTH),
-                @"caller": @(c)
             });
         }
         g_in_probe = 0;
@@ -451,6 +405,91 @@ static id hook_tmx_profile(id self, SEL _cmd, NSDictionary *opts, id cb) {
     return orig_tmx_profile(self, _cmd, opts, cb);
 }
 
+// --- Directly invoke the app's own SDK functions inside Walmart ---
+static void invoke_app_sdk_checks(void) {
+    uintptr_t px_base = 0, ff_base = 0, tmx_base = 0;
+    uint32_t cnt = _dyld_image_count();
+    for (uint32_t i = 0; i < cnt; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (!nm) continue;
+        if (strstr(nm, "PerimeterX_SDK")) px_base = (uintptr_t)_dyld_get_image_header(i);
+        else if (strstr(nm, "FraudForce.framework/FraudForce")) ff_base = (uintptr_t)_dyld_get_image_header(i);
+        else if (strstr(nm, "TMXProfiling.framework/TMXProfiling")) tmx_base = (uintptr_t)_dyld_get_image_header(i);
+    }
+
+    // 1. PerimeterX sub_5A1DC (direct call)
+    id px5a1dc = [NSNull null];
+    if (px_base) {
+        int (*fn_px_jb)(void) = (int (*)(void))(px_base + 0x5a1dc);
+        px5a1dc = @(fn_px_jb());
+    }
+
+    // 2. FraudForce FFMClassOneFour direct detector calls + blackbox
+    id ff_cofo02 = [NSNull null];
+    id ff_dbg = [NSNull null];
+    id ff_dylibs = [NSNull null];
+    Class ffm14 = objc_getClass("FFMClassOneFour");
+    if (ffm14) {
+        id inst = [[ffm14 alloc] init];
+        SEL s02 = NSSelectorFromString(@"cofoSymbolZeroTwo");
+        if (inst && [inst respondsToSelector:s02]) {
+            int (*fn02)(id, SEL) = (int (*)(id, SEL))[inst methodForSelector:s02];
+            ff_cofo02 = @(fn02(inst, s02));
+        }
+    }
+    if (ff_base) {
+        int (*fn_dbg)(void) = (int (*)(void))(ff_base + 0x12b78);
+        ff_dbg = @(fn_dbg());
+        int (*fn_dy)(id, SEL) = (int (*)(id, SEL))(ff_base + 0x12960);
+        if (ffm14) {
+            id inst = [[ffm14 alloc] init];
+            ff_dylibs = @(fn_dy(inst, NSSelectorFromString(@"cofoSymbolOneEight")));
+        }
+    }
+
+    NSString *ff_bb = @"";
+    Class ffCls = objc_getClass("FraudForce");
+    if (ffCls) {
+        ff_bb = [ffCls performSelector:@selector(blackbox)] ?: @"";
+    }
+
+    // 3. TMXProfiling direct proxy helper (0x7d960) + live profileDeviceUsing:
+    NSString *tmx_spx = @"";
+    if (tmx_base) {
+        NSString *(*fn_spx)(void) = (NSString *(*)(void))(tmx_base + 0x7d960);
+        NSString *r = fn_spx();
+        if (r) tmx_spx = r;
+    }
+
+    BOOL tmx_triggered = NO;
+    Class tmxCls = objc_getClass("TMXProfiling");
+    if (tmxCls && [tmxCls respondsToSelector:@selector(sharedInstance)]) {
+        id tmxInst = [tmxCls performSelector:@selector(sharedInstance)];
+        SEL profSel = @selector(profileDeviceUsing:callbackBlock:);
+        if (tmxInst && [tmxInst respondsToSelector:profSel]) {
+            tmx_triggered = YES;
+            void (*fn_prof)(id, SEL, NSDictionary *, id) = (void (*)(id, SEL, NSDictionary *, id))[tmxInst methodForSelector:profSel];
+            fn_prof(tmxInst, profSel, @{@"session_id": @"wmprobe-direct-check"}, ^(NSDictionary *res) {
+                probe_log(@"tmx_direct_callback", @{@"result": res ? [res description] : @"nil"});
+            });
+        }
+    }
+
+    probe_log(@"direct_sdk_results", @{
+        @"px_base": @(px_base),
+        @"ff_base": @(ff_base),
+        @"tmx_base": @(tmx_base),
+        @"px_sub_5A1DC": px5a1dc,
+        @"ff_cofoSymbolZeroTwo": ff_cofo02,
+        @"ff_debug_12b78": ff_dbg,
+        @"ff_dylibs_12960": ff_dylibs,
+        @"ff_blackbox_len": @(ff_bb.length),
+        @"ff_blackbox_prefix": ff_bb.length > 24 ? [ff_bb substringToIndex:24] : ff_bb,
+        @"tmx_spx_7d960": tmx_spx,
+        @"tmx_profile_triggered": @(tmx_triggered)
+    });
+}
+
 __attribute__((constructor))
 static void wmprobe_init(void) {
     probe_log(@"init", @{@"pid": @(getpid()), @"tmp": NSTemporaryDirectory() ?: @""});
@@ -530,4 +569,8 @@ static void wmprobe_init(void) {
         UITextView *tv = n.object;
         probe_log(@"text_input", @{@"cls": @"UITextView", @"len": @(tv.text.length)});
     }];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        invoke_app_sdk_checks();
+    });
 }
