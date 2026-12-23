@@ -1,8 +1,10 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <CoreMotion/CoreMotion.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
+#import <mach-o/getsect.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <sys/stat.h>
@@ -48,12 +50,9 @@ static void probe_log(NSString *kind, NSDictionary *data) {
     pthread_mutex_unlock(&g_log_lock);
 }
 
-static int (*orig_dladdr)(const void *, Dl_info *) = NULL;
-
 static const char *caller_image(void *ra) {
     Dl_info info;
-    int r = orig_dladdr ? orig_dladdr(ra, &info) : dladdr(ra, &info);
-    if (r && info.dli_fname) {
+    if (dladdr(ra, &info) && info.dli_fname) {
         const char *slash = strrchr(info.dli_fname, '/');
         return slash ? slash + 1 : info.dli_fname;
     }
@@ -154,56 +153,6 @@ static int hook_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen)
             });
             g_in_probe = 0;
         }
-    }
-    return r;
-}
-
-// --- Real empirical _dyld_image_count / _dyld_get_image_name / dladdr / sysctl / getifaddrs / proxy observers ---
-static uint32_t (*orig_dyld_count)(void) = NULL;
-static uint32_t hook_dyld_count(void) {
-    uint32_t r = orig_dyld_count();
-    if (!g_in_probe) {
-        g_in_probe = 1;
-        const char *c = caller_image(__builtin_return_address(0));
-        if (is_sdk_or_app_caller(c)) {
-            probe_log(@"dyld_scan", @{@"fn": @"_dyld_image_count", @"ret": @(r), @"caller": @(c)});
-        }
-        g_in_probe = 0;
-    }
-    return r;
-}
-
-static const char *(*orig_dyld_name)(uint32_t) = NULL;
-static const char *hook_dyld_name(uint32_t idx) {
-    const char *r = orig_dyld_name(idx);
-    if (!g_in_probe && r && is_jb_path(r)) {
-        g_in_probe = 1;
-        const char *c = caller_image(__builtin_return_address(0));
-        if (is_sdk_or_app_caller(c)) {
-            probe_log(@"dyld_jb_seen_by_sdk", @{@"idx": @(idx), @"image": @(r), @"caller": @(c)});
-        }
-        g_in_probe = 0;
-    }
-    return r;
-}
-
-static int hook_dladdr(const void *addr, Dl_info *info) {
-    int r = orig_dladdr(addr, info);
-    if (!g_in_probe) {
-        g_in_probe = 1;
-        const char *c = caller_image(__builtin_return_address(0));
-        if (is_sdk_or_app_caller(c)) {
-            const char *fname = (r && info && info->dli_fname) ? info->dli_fname : "(null)";
-            if (r == 0 || is_jb_path(fname)) {
-                probe_log(@"dladdr_probe", @{
-                    @"caller": @(c),
-                    @"ret": @(r),
-                    @"fname": @(fname),
-                    @"sname": (r && info && info->dli_sname) ? @(info->dli_sname) : @""
-                });
-            }
-        }
-        g_in_probe = 0;
     }
     return r;
 }
@@ -383,7 +332,7 @@ static void hook_sendEvent(id self, SEL _cmd, UIEvent *event) {
     orig_sendEvent(self, _cmd, event);
 }
 
-// --- FraudForce & FFMClassOneFour passive observers ---
+// --- FraudForce & TMXProfiling observers ---
 static NSString *(*orig_ff_blackbox)(id, SEL) = NULL;
 static NSString *hook_ff_blackbox(id self, SEL _cmd) {
     NSString *bb = orig_ff_blackbox(self, _cmd);
@@ -395,29 +344,72 @@ static NSString *hook_ff_blackbox(id self, SEL _cmd) {
     return bb;
 }
 
-static void check_dyld_and_detectors(NSString *stage) {
-    g_in_probe = 1;
-    uint32_t cnt = orig_dyld_count ? orig_dyld_count() : _dyld_image_count();
-    NSMutableArray *hits = [NSMutableArray array];
-    for (uint32_t i = 0; i < cnt; i++) {
-        const char *nm = orig_dyld_name ? orig_dyld_name(i) : _dyld_get_image_name(i);
-        if (nm && is_jb_path(nm)) {
-            [hits addObject:@(nm)];
+static id (*orig_tmx_profile)(id, SEL, NSDictionary *, id) = NULL;
+static id hook_tmx_profile(id self, SEL _cmd, NSDictionary *opts, id cb) {
+    probe_log(@"tmx_profile_call", @{@"keys": opts ? opts.allKeys : @[]});
+    return orig_tmx_profile(self, _cmd, opts, cb);
+}
+
+// --- Measure __TEXT.__text SHA-256 + ElleKit trampoline count in memory ---
+static NSDictionary *inspect_text_section(const struct mach_header_64 *hdr) {
+    if (!hdr || hdr->magic != MH_MAGIC_64) return @{};
+    unsigned long secSize = 0;
+    uint8_t *secPtr = getsectiondata(hdr, "__TEXT", "__text", &secSize);
+    if (!secPtr || secSize == 0) return @{};
+
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(secPtr, (CC_LONG)secSize, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:64];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+
+    // Scan for ElleKit/Substrate ARM64 trampoline: ldr x16, #8 (0x58000050) + br x16 (0xd61f0200)
+    int trampolines = 0;
+    const uint32_t *insns = (const uint32_t *)secPtr;
+    unsigned long nInsns = secSize / 4;
+    for (unsigned long i = 0; i + 1 < nInsns; i++) {
+        if (insns[i] == 0x58000050u && insns[i + 1] == 0xd61f0200u) {
+            trampolines++;
         }
     }
+    return @{
+        @"size": @(secSize),
+        @"sha256": hex,
+        @"ellekit_trampolines": @(trampolines)
+    };
+}
+
+static void check_dyld_and_detectors(NSString *stage) {
+    g_in_probe = 1;
+    uint32_t cnt = _dyld_image_count();
+    NSMutableArray *hits = [NSMutableArray array];
+    NSMutableDictionary *textHashes = [NSMutableDictionary dictionary];
     id pxRes = [NSNull null];
+
     for (uint32_t i = 0; i < cnt; i++) {
-        const char *nm = orig_dyld_name ? orig_dyld_name(i) : _dyld_get_image_name(i);
-        if (nm && strstr(nm, "PerimeterX_SDK")) {
-            const struct mach_header *hdr = _dyld_get_image_header(i);
+        const char *nm = _dyld_get_image_name(i);
+        if (!nm) continue;
+        if (is_jb_path(nm)) {
+            [hits addObject:@(nm)];
+        }
+        const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        if (strstr(nm, "/Walmart.app/Walmart") && !strstr(nm, ".framework")) {
+            textHashes[@"Walmart"] = inspect_text_section(hdr);
+        } else if (strstr(nm, "TMXProfiling.framework/TMXProfiling")) {
+            textHashes[@"TMXProfiling"] = inspect_text_section(hdr);
+        } else if (strstr(nm, "TMXBehavioSec.framework/TMXBehavioSec")) {
+            textHashes[@"TMXBehavioSec"] = inspect_text_section(hdr);
+        } else if (strstr(nm, "FraudForce.framework/FraudForce")) {
+            textHashes[@"FraudForce"] = inspect_text_section(hdr);
+        } else if (strstr(nm, "PerimeterX_SDK.framework/PerimeterX_SDK")) {
+            textHashes[@"PerimeterX_SDK"] = inspect_text_section(hdr);
             if (hdr) {
                 int (*px_jb)(void) = (int (*)(void))((uintptr_t)hdr + 0x5a1dc);
                 pxRes = @(px_jb());
             }
-            break;
         }
     }
-    // Also read live system proxy settings directly
     NSDictionary *proxyDict = nil;
     if (orig_CFNetworkCopySystemProxySettings) {
         proxyDict = (__bridge_transfer NSDictionary *)orig_CFNetworkCopySystemProxySettings();
@@ -427,6 +419,7 @@ static void check_dyld_and_detectors(NSString *stage) {
         @"dyld_visible_count": @(cnt),
         @"dyld_jb_hits": hits,
         @"px_0x5a1dc_ret": pxRes,
+        @"text_integrity": textHashes,
         @"system_proxy": proxyDict ?: @{}
     });
     g_in_probe = 0;
@@ -449,9 +442,6 @@ static void wmprobe_init(void) {
         g_MSHook((void *)access, (void *)hook_access, (void **)&orig_access);
         g_MSHook((void *)fopen, (void *)hook_fopen, (void **)&orig_fopen);
         g_MSHook((void *)bind, (void *)hook_bind, (void **)&orig_bind);
-        g_MSHook((void *)_dyld_image_count, (void *)hook_dyld_count, (void **)&orig_dyld_count);
-        g_MSHook((void *)_dyld_get_image_name, (void *)hook_dyld_name, (void **)&orig_dyld_name);
-        g_MSHook((void *)dladdr, (void *)hook_dladdr, (void **)&orig_dladdr);
         g_MSHook((void *)sysctl, (void *)hook_sysctl, (void **)&orig_sysctl);
         g_MSHook((void *)getifaddrs, (void *)hook_getifaddrs, (void **)&orig_getifaddrs);
         void *cfp = dlsym(RTLD_DEFAULT, "CFNetworkCopySystemProxySettings");
@@ -486,6 +476,12 @@ static void wmprobe_init(void) {
     if (ffCls) {
         Method mbb = class_getClassMethod(ffCls, @selector(blackbox));
         if (mbb) orig_ff_blackbox = (NSString *(*)(id, SEL))method_setImplementation(mbb, (IMP)hook_ff_blackbox);
+    }
+
+    Class tmxCls = objc_getClass("TMXProfiling");
+    if (tmxCls) {
+        Method mt = class_getInstanceMethod(tmxCls, @selector(profileDeviceUsing:callbackBlock:));
+        if (mt) orig_tmx_profile = (id (*)(id, SEL, NSDictionary *, id))method_setImplementation(mt, (IMP)hook_tmx_profile);
     }
 
     [[NSNotificationCenter defaultCenter] addObserverForName:UITextFieldTextDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
