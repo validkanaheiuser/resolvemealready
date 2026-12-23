@@ -1,0 +1,348 @@
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <objc/runtime.h>
+#import <dlfcn.h>
+#import <sys/stat.h>
+#import <sys/socket.h>
+#import <netinet/in.h>
+#import <unistd.h>
+#import <fcntl.h>
+#import <string.h>
+#import <stdio.h>
+#import <errno.h>
+#import <pthread.h>
+
+typedef void (*MSHookFunction_t)(void *sym, void *rep, void **orig);
+static MSHookFunction_t g_MSHook = NULL;
+static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_log_fd = -1;
+
+static void probe_log(NSString *kind, NSDictionary *data) {
+    if (!kind) return;
+    NSDictionary *entry = @{
+        @"kind": kind,
+        @"ts": @((long long)([[NSDate date] timeIntervalSince1970] * 1000.0)),
+        @"data": data ?: @{}
+    };
+    NSError *err = nil;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:entry options:0 error:&err];
+    if (!json) return;
+
+    pthread_mutex_lock(&g_log_lock);
+    if (g_log_fd < 0) {
+        NSString *p = [NSTemporaryDirectory() stringByAppendingPathComponent:@"wmprobe.jsonl"];
+        g_log_fd = open(p.UTF8String, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    }
+    if (g_log_fd >= 0) {
+        write(g_log_fd, json.bytes, json.length);
+        write(g_log_fd, "\n", 1);
+    }
+    pthread_mutex_unlock(&g_log_lock);
+}
+
+static const char *caller_image(void *ra) {
+    Dl_info info;
+    if (dladdr(ra, &info) && info.dli_fname) {
+        const char *slash = strrchr(info.dli_fname, '/');
+        return slash ? slash + 1 : info.dli_fname;
+    }
+    return "unknown";
+}
+
+static bool is_jb_path(const char *p) {
+    if (!p) return false;
+    const char *tokens[] = {
+        "cydia", "Cydia", "sileo", "Sileo", "zebra", "Zebra", "filza", "Filza",
+        "jbroot", "/var/jb", "dopamine", "Dopamine", "ellekit", "Substrate",
+        "substrate", "TweakInject", "bash", "sshd", "apt", "dpkg", "jailbreak",
+        "procursus", "SSLKillSwitch", "wmprobe", "wmhook", "wmfarmd", "frida"
+    };
+    for (size_t i = 0; i < sizeof(tokens)/sizeof(tokens[0]); i++) {
+        if (strstr(p, tokens[i])) return true;
+    }
+    return false;
+}
+
+// --- Passive C-level probes ---
+static int (*orig_stat)(const char *, struct stat *) = NULL;
+static int hook_stat(const char *path, struct stat *st) {
+    int r = orig_stat(path, st);
+    if (is_jb_path(path)) {
+        probe_log(@"fs_probe", @{
+            @"fn": @"stat",
+            @"path": path ? @(path) : @"",
+            @"ret": @(r),
+            @"caller": @(caller_image(__builtin_return_address(0)))
+        });
+    }
+    return r;
+}
+
+static int (*orig_lstat)(const char *, struct stat *) = NULL;
+static int hook_lstat(const char *path, struct stat *st) {
+    int r = orig_lstat(path, st);
+    if (is_jb_path(path)) {
+        probe_log(@"fs_probe", @{
+            @"fn": @"lstat",
+            @"path": path ? @(path) : @"",
+            @"ret": @(r),
+            @"caller": @(caller_image(__builtin_return_address(0)))
+        });
+    }
+    return r;
+}
+
+static int (*orig_access)(const char *, int) = NULL;
+static int hook_access(const char *path, int mode) {
+    int r = orig_access(path, mode);
+    if (is_jb_path(path)) {
+        probe_log(@"fs_probe", @{
+            @"fn": @"access",
+            @"path": path ? @(path) : @"",
+            @"ret": @(r),
+            @"caller": @(caller_image(__builtin_return_address(0)))
+        });
+    }
+    return r;
+}
+
+static FILE *(*orig_fopen)(const char *, const char *) = NULL;
+static FILE *hook_fopen(const char *path, const char *mode) {
+    FILE *f = orig_fopen(path, mode);
+    if (is_jb_path(path)) {
+        probe_log(@"fs_probe", @{
+            @"fn": @"fopen",
+            @"path": path ? @(path) : @"",
+            @"ret": @(f != NULL ? 1 : 0),
+            @"caller": @(caller_image(__builtin_return_address(0)))
+        });
+    }
+    return f;
+}
+
+static int (*orig_bind)(int, const struct sockaddr *, socklen_t) = NULL;
+static int hook_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
+    int r = orig_bind(sockfd, addr, addrlen);
+    if (addr && addr->sa_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+        uint16_t port = ntohs(sin->sin_port);
+        if (port == 22) {
+            probe_log(@"bind22", @{
+                @"port": @(22),
+                @"ret": @(r),
+                @"errno": @(errno),
+                @"caller": @(caller_image(__builtin_return_address(0)))
+            });
+        }
+    }
+    return r;
+}
+
+// --- NSFileManager passive JB path observer ---
+static BOOL (*orig_fileExists)(id, SEL, NSString *) = NULL;
+static BOOL hook_fileExists(id self, SEL _cmd, NSString *path) {
+    BOOL r = orig_fileExists(self, _cmd, path);
+    if (path && is_jb_path(path.UTF8String)) {
+        probe_log(@"fs_probe", @{
+            @"fn": @"fileExistsAtPath:",
+            @"path": path,
+            @"ret": @(r),
+            @"caller": @(caller_image(__builtin_return_address(0)))
+        });
+    }
+    return r;
+}
+
+// --- NSURLSession plaintext request logger ---
+static void log_url_request(NSString *selName, NSURLRequest *req, NSData *extraBody) {
+    if (!req || !req.URL) return;
+    NSString *url = req.URL.absoluteString ?: @"";
+    NSString *low = url.lowercaseString;
+    if (!([low containsString:@"perimeterx"] ||
+          [low containsString:@"drfdisvc"] ||
+          [low containsString:@"online-metrix"] ||
+          [low containsString:@"analytics.mobile"] ||
+          [low containsString:@"walmart.com/orchestra"])) {
+        return;
+    }
+    NSData *body = extraBody ?: req.HTTPBody;
+    NSString *bodyStr = @"";
+    if (body.length > 0) {
+        NSUInteger cap = body.length > 16384 ? 16384 : body.length;
+        NSString *s = [[NSString alloc] initWithBytes:body.bytes length:cap encoding:NSUTF8StringEncoding];
+        bodyStr = s ?: [NSString stringWithFormat:@"<binary len=%lu>", (unsigned long)body.length];
+    }
+    probe_log(@"net_req", @{
+        @"sel": selName,
+        @"method": req.HTTPMethod ?: @"GET",
+        @"url": url,
+        @"headers": req.allHTTPHeaderFields ?: @{},
+        @"body_len": @(body.length),
+        @"body": bodyStr
+    });
+}
+
+static id (*orig_dataTask)(id, SEL, NSURLRequest *) = NULL;
+static id hook_dataTask(id self, SEL _cmd, NSURLRequest *req) {
+    log_url_request(@"dataTaskWithRequest:", req, nil);
+    return orig_dataTask(self, _cmd, req);
+}
+
+static id (*orig_dataTaskCH)(id, SEL, NSURLRequest *, id) = NULL;
+static id hook_dataTaskCH(id self, SEL _cmd, NSURLRequest *req, id ch) {
+    log_url_request(@"dataTaskWithRequest:completionHandler:", req, nil);
+    return orig_dataTaskCH(self, _cmd, req, ch);
+}
+
+static id (*orig_uploadData)(id, SEL, NSURLRequest *, NSData *) = NULL;
+static id hook_uploadData(id self, SEL _cmd, NSURLRequest *req, NSData *data) {
+    log_url_request(@"uploadTaskWithRequest:fromData:", req, data);
+    return orig_uploadData(self, _cmd, req, data);
+}
+
+static id (*orig_uploadDataCH)(id, SEL, NSURLRequest *, NSData *, id) = NULL;
+static id hook_uploadDataCH(id self, SEL _cmd, NSURLRequest *req, NSData *data, id ch) {
+    log_url_request(@"uploadTaskWithRequest:fromData:completionHandler:", req, data);
+    return orig_uploadDataCH(self, _cmd, req, data, ch);
+}
+
+// --- Touch & Event logger ---
+static void (*orig_sendEvent)(id, SEL, UIEvent *) = NULL;
+static void hook_sendEvent(id self, SEL _cmd, UIEvent *event) {
+    if (event && event.type == UIEventTypeTouches) {
+        NSSet<UITouch *> *touches = [event allTouches];
+        if (touches.count > 0) {
+            NSMutableArray *arr = [NSMutableArray arrayWithCapacity:touches.count];
+            for (UITouch *t in touches) {
+                CGPoint pt = [t locationInView:nil];
+                [arr addObject:@{
+                    @"phase": @(t.phase),
+                    @"x": @(pt.x),
+                    @"y": @(pt.y),
+                    @"r": @(t.majorRadius),
+                    @"tol": @(t.majorRadiusTolerance),
+                    @"force": @(t.force),
+                    @"maxForce": @(t.maximumPossibleForce),
+                    @"type": @(t.type),
+                    @"t": @(t.timestamp)
+                }];
+            }
+            probe_log(@"touch", @{@"touches": arr});
+        }
+    }
+    orig_sendEvent(self, _cmd, event);
+}
+
+// --- FraudForce blackbox observer ---
+static NSString *(*orig_ff_blackbox)(id, SEL) = NULL;
+static NSString *hook_ff_blackbox(id self, SEL _cmd) {
+    NSString *bb = orig_ff_blackbox(self, _cmd);
+    probe_log(@"fraudforce_blackbox_call", @{
+        @"len": @(bb.length),
+        @"prefix": bb.length > 24 ? [bb substringToIndex:24] : (bb ?: @""),
+        @"value": bb ?: @""
+    });
+    return bb;
+}
+
+static void check_dyld_and_detectors(NSString *stage) {
+    uint32_t cnt = _dyld_image_count();
+    NSMutableArray *hits = [NSMutableArray array];
+    for (uint32_t i = 0; i < cnt; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (nm && is_jb_path(nm)) {
+            [hits addObject:@(nm)];
+        }
+    }
+    id pxRes = [NSNull null];
+    for (uint32_t i = 0; i < cnt; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (nm && strstr(nm, "PerimeterX_SDK")) {
+            const struct mach_header *hdr = _dyld_get_image_header(i);
+            if (hdr) {
+                int (*px_jb)(void) = (int (*)(void))((uintptr_t)hdr + 0x5a1dc);
+                pxRes = @(px_jb());
+            }
+            break;
+        }
+    }
+    probe_log(@"env_snapshot", @{
+        @"stage": stage,
+        @"dyld_visible_count": @(cnt),
+        @"dyld_jb_hits": hits,
+        @"px_0x5a1dc_ret": pxRes
+    });
+}
+
+__attribute__((constructor))
+static void wmprobe_init(void) {
+    probe_log(@"init", @{@"pid": @(getpid()), @"tmp": NSTemporaryDirectory() ?: @""});
+
+    void *ms = dlsym(RTLD_DEFAULT, "MSHookFunction");
+    if (!ms) {
+        void *h = dlopen("/usr/lib/libellekit.dylib", RTLD_NOW | RTLD_NOLOAD);
+        if (h) ms = dlsym(h, "MSHookFunction");
+    }
+    g_MSHook = (MSHookFunction_t)ms;
+
+    if (g_MSHook) {
+        g_MSHook((void *)stat, (void *)hook_stat, (void **)&orig_stat);
+        g_MSHook((void *)lstat, (void *)hook_lstat, (void **)&orig_lstat);
+        g_MSHook((void *)access, (void *)hook_access, (void **)&orig_access);
+        g_MSHook((void *)fopen, (void *)hook_fopen, (void **)&orig_fopen);
+        g_MSHook((void *)bind, (void *)hook_bind, (void **)&orig_bind);
+    }
+
+    Class fmCls = objc_getClass("NSFileManager");
+    if (fmCls) {
+        Method mf = class_getInstanceMethod(fmCls, @selector(fileExistsAtPath:));
+        if (mf) orig_fileExists = (BOOL (*)(id, SEL, NSString *))method_setImplementation(mf, (IMP)hook_fileExists);
+    }
+
+    Class sessCls = objc_getClass("NSURLSession");
+    if (sessCls) {
+        Method m1 = class_getInstanceMethod(sessCls, @selector(dataTaskWithRequest:));
+        if (m1) orig_dataTask = (id (*)(id, SEL, NSURLRequest *))method_setImplementation(m1, (IMP)hook_dataTask);
+        Method m2 = class_getInstanceMethod(sessCls, @selector(dataTaskWithRequest:completionHandler:));
+        if (m2) orig_dataTaskCH = (id (*)(id, SEL, NSURLRequest *, id))method_setImplementation(m2, (IMP)hook_dataTaskCH);
+        Method m3 = class_getInstanceMethod(sessCls, @selector(uploadTaskWithRequest:fromData:));
+        if (m3) orig_uploadData = (id (*)(id, SEL, NSURLRequest *, NSData *))method_setImplementation(m3, (IMP)hook_uploadData);
+        Method m4 = class_getInstanceMethod(sessCls, @selector(uploadTaskWithRequest:fromData:completionHandler:));
+        if (m4) orig_uploadDataCH = (id (*)(id, SEL, NSURLRequest *, NSData *, id))method_setImplementation(m4, (IMP)hook_uploadDataCH);
+    }
+
+    Class appCls = objc_getClass("UIApplication");
+    if (appCls) {
+        Method me = class_getInstanceMethod(appCls, @selector(sendEvent:));
+        if (me) orig_sendEvent = (void (*)(id, SEL, UIEvent *))method_setImplementation(me, (IMP)hook_sendEvent);
+    }
+
+    Class ffCls = objc_getClass("FraudForce");
+    if (ffCls) {
+        Method mbb = class_getClassMethod(ffCls, @selector(blackbox));
+        if (mbb) orig_ff_blackbox = (NSString *(*)(id, SEL))method_setImplementation(mbb, (IMP)hook_ff_blackbox);
+    }
+
+    [[NSNotificationCenter defaultCenter] addObserverForName:UITextFieldTextDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        UITextField *tf = n.object;
+        probe_log(@"text_input", @{@"cls": @"UITextField", @"len": @(tf.text.length), @"secure": @(tf.secureTextEntry)});
+    }];
+    [[NSNotificationCenter defaultCenter] addObserverForName:UITextViewTextDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        UITextView *tv = n.object;
+        probe_log(@"text_input", @{@"cls": @"UITextView", @"len": @(tv.text.length)});
+    }];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        check_dyld_and_detectors(@"t+3s");
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        check_dyld_and_detectors(@"t+8s");
+        Class ff = objc_getClass("FraudForce");
+        if (ff) {
+            NSString *bb = [ff performSelector:@selector(blackbox)];
+            probe_log(@"fraudforce_blackbox_t8s", @{@"len": @(bb.length), @"prefix": bb.length > 24 ? [bb substringToIndex:24] : (bb ?: @""), @"value": bb ?: @""});
+        }
+    });
+}
