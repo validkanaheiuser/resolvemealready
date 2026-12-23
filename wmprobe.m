@@ -2,10 +2,15 @@
 #import <UIKit/UIKit.h>
 #import <CoreMotion/CoreMotion.h>
 #import <CoreLocation/CoreLocation.h>
-#import <WebKit/WebKit.h>
 #import <Security/Security.h>
+#import <SystemConfiguration/SystemConfiguration.h>
+#import <SystemConfiguration/CaptiveNetwork.h>
+#import <CoreTelephony/CTTelephonyNetworkInfo.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <mach-o/dyld.h>
+#import <mach-o/loader.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <dlfcn.h>
 #import <sys/stat.h>
 #import <sys/socket.h>
@@ -19,6 +24,7 @@
 #import <stdio.h>
 #import <errno.h>
 #import <pthread.h>
+#import <math.h>
 
 typedef void (*MSHookFunction_t)(void *sym, void *rep, void **orig);
 static MSHookFunction_t g_MSHook = NULL;
@@ -26,27 +32,55 @@ static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_log_fd = -1;
 static __thread int g_in_probe = 0;
 
+static id json_safe(id obj) {
+    if (!obj || obj == [NSNull null]) return [NSNull null];
+    if ([obj isKindOfClass:[NSString class]]) return obj;
+    if ([obj isKindOfClass:[NSNumber class]]) {
+        double d = [(NSNumber *)obj doubleValue];
+        return isfinite(d) ? obj : @(0);
+    }
+    if ([obj isKindOfClass:[NSArray class]]) {
+        NSMutableArray *arr = [NSMutableArray array];
+        for (id item in (NSArray *)obj) [arr addObject:json_safe(item)];
+        return arr;
+    }
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+        [(NSDictionary *)obj enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {
+            NSString *ks = [k isKindOfClass:[NSString class]] ? k : [k description];
+            if (ks) dict[ks] = json_safe(v);
+        }];
+        return dict;
+    }
+    return [obj description] ?: @"";
+}
+
 static void probe_log(NSString *kind, NSDictionary *data) {
     if (!kind) return;
-    NSDictionary *entry = @{
-        @"kind": kind,
-        @"ts": @((long long)([[NSDate date] timeIntervalSince1970] * 1000.0)),
-        @"data": data ?: @{}
-    };
-    NSError *err = nil;
-    NSData *json = [NSJSONSerialization dataWithJSONObject:entry options:0 error:&err];
-    if (!json) return;
+    @try {
+        NSDictionary *entry = @{
+            @"kind": kind,
+            @"ts": @((long long)([[NSDate date] timeIntervalSince1970] * 1000.0)),
+            @"data": json_safe(data ?: @{})
+        };
+        if (![NSJSONSerialization isValidJSONObject:entry]) return;
+        NSError *err = nil;
+        NSData *json = [NSJSONSerialization dataWithJSONObject:entry options:0 error:&err];
+        if (!json) return;
 
-    pthread_mutex_lock(&g_log_lock);
-    if (g_log_fd < 0) {
-        NSString *p = [NSTemporaryDirectory() stringByAppendingPathComponent:@"wmprobe.jsonl"];
-        g_log_fd = open(p.UTF8String, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        pthread_mutex_lock(&g_log_lock);
+        if (g_log_fd < 0) {
+            NSString *p = [NSTemporaryDirectory() stringByAppendingPathComponent:@"wmprobe.jsonl"];
+            g_log_fd = open(p.UTF8String, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        }
+        if (g_log_fd >= 0) {
+            write(g_log_fd, json.bytes, json.length);
+            write(g_log_fd, "\n", 1);
+        }
+        pthread_mutex_unlock(&g_log_lock);
+    } @catch (NSException *ex) {
+        (void)ex;
     }
-    if (g_log_fd >= 0) {
-        write(g_log_fd, json.bytes, json.length);
-        write(g_log_fd, "\n", 1);
-    }
-    pthread_mutex_unlock(&g_log_lock);
 }
 
 static const char *caller_image(void *ra) {
@@ -79,16 +113,52 @@ static bool is_jb_path(const char *p) {
     return false;
 }
 
-static bool is_static_media_url(NSString *url) {
-    if (!url.length) return true;
-    NSString *low = url.lowercaseString;
-    if ([low containsString:@"walmartimages.com"] &&
-        ([low containsString:@".png"] || [low containsString:@".jpg"] ||
-         [low containsString:@".jpeg"] || [low containsString:@".webp"] ||
-         [low containsString:@".gif"])) {
-        return true;
+static NSString *sha256_text_section(uintptr_t base, NSUInteger *outSize) {
+    if (outSize) *outSize = 0;
+    if (!base) return @"";
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)base;
+    if (mh->magic != MH_MAGIC_64) return @"";
+
+    const uint8_t *ptr = (const uint8_t *)(mh + 1);
+    uintptr_t text_vmaddr = 0;
+    uintptr_t slide = 0;
+    BOOL have_text_seg = NO;
+    uint64_t sect_addr = 0;
+    uint64_t sect_size = 0;
+
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)ptr;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            if (strcmp(seg->segname, "__TEXT") == 0) {
+                text_vmaddr = (uintptr_t)seg->vmaddr;
+                slide = base - text_vmaddr;
+                have_text_seg = YES;
+                const struct section_64 *sects = (const struct section_64 *)(seg + 1);
+                for (uint32_t j = 0; j < seg->nsects; j++) {
+                    if (strcmp(sects[j].sectname, "__text") == 0) {
+                        sect_addr = sects[j].addr;
+                        sect_size = sects[j].size;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        ptr += lc->cmdsize;
     }
-    return false;
+
+    if (!have_text_seg || !sect_addr || !sect_size) return @"";
+    const void *mem = (const void *)((uintptr_t)sect_addr + slide);
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(mem, (CC_LONG)sect_size, digest);
+    if (outSize) *outSize = (NSUInteger)sect_size;
+
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return hex;
 }
 
 // --- Passive C-level observers ---
@@ -293,7 +363,7 @@ static CFArrayRef hook_CFNetworkCopyProxiesForURL(CFURLRef url, CFDictionaryRef 
             probe_log(@"sdk_proxy_check", @{
                 @"fn": @"CFNetworkCopyProxiesForURL",
                 @"caller": @(c),
-                @"url": url ? [(__bridge NSURL *)url absoluteString] : @"",
+                @"url": url ? ([(__bridge NSURL *)url absoluteString] ?: @"") : @"",
                 @"proxies": nsa ?: @[]
             });
         }
@@ -358,105 +428,7 @@ static BOOL hook_fileExists(id self, SEL _cmd, NSString *path) {
     return r;
 }
 
-// --- NSURLSession FULL API Request + Response Capture ---
-static void log_url_request(NSString *selName, NSURLRequest *req, NSData *extraBody) {
-    if (!req || !req.URL) return;
-    NSString *url = req.URL.absoluteString ?: @"";
-    if (is_static_media_url(url)) return;
-
-    NSData *body = extraBody ?: req.HTTPBody;
-    NSString *bodyStr = @"";
-    if (body.length > 0) {
-        NSUInteger cap = body.length > 65536 ? 65536 : body.length;
-        NSString *s = [[NSString alloc] initWithBytes:body.bytes length:cap encoding:NSUTF8StringEncoding];
-        bodyStr = s ?: [NSString stringWithFormat:@"<binary len=%lu>", (unsigned long)body.length];
-    }
-    probe_log(@"net_req", @{
-        @"sel": selName,
-        @"method": req.HTTPMethod ?: @"GET",
-        @"url": url,
-        @"headers": req.allHTTPHeaderFields ?: @{},
-        @"body_len": @(body.length),
-        @"body": bodyStr
-    });
-}
-
-static void log_url_response(NSString *url, NSURLResponse *resp, NSData *data, NSError *err) {
-    if (!url.length || is_static_media_url(url)) return;
-    NSInteger status = 0;
-    NSDictionary *hdrs = @{};
-    if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
-        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
-        status = hr.statusCode;
-        hdrs = hr.allHeaderFields ?: @{};
-    }
-    NSString *bodyStr = @"";
-    if (data.length > 0) {
-        NSUInteger cap = data.length > 16384 ? 16384 : data.length;
-        NSString *s = [[NSString alloc] initWithBytes:data.bytes length:cap encoding:NSUTF8StringEncoding];
-        bodyStr = s ?: [NSString stringWithFormat:@"<binary len=%lu>", (unsigned long)data.length];
-    }
-    probe_log(@"net_resp", @{
-        @"url": url,
-        @"status": @(status),
-        @"error": err ? (err.localizedDescription ?: @"err") : @"",
-        @"headers": hdrs,
-        @"body_len": @(data.length),
-        @"body": bodyStr
-    });
-}
-
-typedef void (^NSDataTaskCH)(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error);
-
-static id (*orig_dataTask)(id, SEL, NSURLRequest *) = NULL;
-static id hook_dataTask(id self, SEL _cmd, NSURLRequest *req) {
-    log_url_request(@"dataTaskWithRequest:", req, nil);
-    return orig_dataTask(self, _cmd, req);
-}
-
-static id (*orig_dataTaskURL)(id, SEL, NSURL *) = NULL;
-static id hook_dataTaskURL(id self, SEL _cmd, NSURL *url) {
-    if (url) log_url_request(@"dataTaskWithURL:", [NSURLRequest requestWithURL:url], nil);
-    return orig_dataTaskURL(self, _cmd, url);
-}
-
-static id (*orig_dataTaskCH)(id, SEL, NSURLRequest *, id) = NULL;
-static id hook_dataTaskCH(id self, SEL _cmd, NSURLRequest *req, id ch) {
-    log_url_request(@"dataTaskWithRequest:completionHandler:", req, nil);
-    if (!ch || !req.URL || is_static_media_url(req.URL.absoluteString)) {
-        return orig_dataTaskCH(self, _cmd, req, ch);
-    }
-    NSString *u = [req.URL.absoluteString copy];
-    NSDataTaskCH origBlock = [ch copy];
-    NSDataTaskCH wrapped = ^(NSData *data, NSURLResponse *resp, NSError *err) {
-        log_url_response(u, resp, data, err);
-        origBlock(data, resp, err);
-    };
-    return orig_dataTaskCH(self, _cmd, req, wrapped);
-}
-
-static id (*orig_uploadData)(id, SEL, NSURLRequest *, NSData *) = NULL;
-static id hook_uploadData(id self, SEL _cmd, NSURLRequest *req, NSData *data) {
-    log_url_request(@"uploadTaskWithRequest:fromData:", req, data);
-    return orig_uploadData(self, _cmd, req, data);
-}
-
-static id (*orig_uploadDataCH)(id, SEL, NSURLRequest *, NSData *, id) = NULL;
-static id hook_uploadDataCH(id self, SEL _cmd, NSURLRequest *req, NSData *data, id ch) {
-    log_url_request(@"uploadTaskWithRequest:fromData:completionHandler:", req, data);
-    if (!ch || !req.URL || is_static_media_url(req.URL.absoluteString)) {
-        return orig_uploadDataCH(self, _cmd, req, data, ch);
-    }
-    NSString *u = [req.URL.absoluteString copy];
-    NSDataTaskCH origBlock = [ch copy];
-    NSDataTaskCH wrapped = ^(NSData *rdata, NSURLResponse *resp, NSError *err) {
-        log_url_response(u, resp, rdata, err);
-        origBlock(rdata, resp, err);
-    };
-    return orig_uploadDataCH(self, _cmd, req, data, wrapped);
-}
-
-// --- Touch, Swipe & CoreMotion Event logger ---
+// --- Touch & CoreMotion Event logger ---
 static void (*orig_sendEvent)(id, SEL, UIEvent *) = NULL;
 static void hook_sendEvent(id self, SEL _cmd, UIEvent *event) {
     if (event && event.type == UIEventTypeTouches) {
@@ -468,15 +440,15 @@ static void hook_sendEvent(id self, SEL _cmd, UIEvent *event) {
                 NSString *vcls = t.view ? NSStringFromClass([t.view class]) : @"";
                 [arr addObject:@{
                     @"phase": @(t.phase),
-                    @"x": @(pt.x),
-                    @"y": @(pt.y),
-                    @"r": @(t.majorRadius),
-                    @"tol": @(t.majorRadiusTolerance),
-                    @"force": @(t.force),
-                    @"maxForce": @(t.maximumPossibleForce),
+                    @"x": @(isfinite(pt.x) ? pt.x : 0.0),
+                    @"y": @(isfinite(pt.y) ? pt.y : 0.0),
+                    @"r": @(isfinite(t.majorRadius) ? t.majorRadius : 0.0),
+                    @"tol": @(isfinite(t.majorRadiusTolerance) ? t.majorRadiusTolerance : 0.0),
+                    @"force": @(isfinite(t.force) ? t.force : 0.0),
+                    @"maxForce": @(isfinite(t.maximumPossibleForce) ? t.maximumPossibleForce : 0.0),
                     @"type": @(t.type),
                     @"taps": @(t.tapCount),
-                    @"t": @(t.timestamp),
+                    @"t": @(isfinite(t.timestamp) ? t.timestamp : 0.0),
                     @"view": vcls ?: @""
                 }];
             }
@@ -511,17 +483,6 @@ static void hook_startDM(id self, SEL _cmd, NSOperationQueue *q, CMDeviceMotionH
     orig_startDM(self, _cmd, q, wrapped);
 }
 
-// --- WKWebView observer ---
-static id (*orig_wk_load)(id, SEL, NSURLRequest *) = NULL;
-static id hook_wk_load(id self, SEL _cmd, NSURLRequest *req) {
-    NSString *ua = [self valueForKey:@"customUserAgent"] ?: @"";
-    probe_log(@"wk_load", @{
-        @"url": req.URL.absoluteString ?: @"",
-        @"customUA": ua
-    });
-    return orig_wk_load(self, _cmd, req);
-}
-
 // --- FraudForce & TMXProfiling observers ---
 static NSString *(*orig_ff_blackbox)(id, SEL) = NULL;
 static NSString *hook_ff_blackbox(id self, SEL _cmd) {
@@ -540,17 +501,27 @@ static id hook_tmx_profile(id self, SEL _cmd, NSDictionary *opts, id cb) {
     return orig_tmx_profile(self, _cmd, opts, cb);
 }
 
-// --- Directly invoke the app's own SDK functions inside Walmart ---
-static void invoke_app_sdk_checks(void) {
-    uintptr_t px_base = 0, ff_base = 0, tmx_base = 0;
+// --- Directly invoke the app's own SDK & system checks (Source of Truth) ---
+static void invoke_app_sdk_checks(NSString *tag) {
+    uintptr_t wm_base = 0, px_base = 0, ff_base = 0, tmx_base = 0, bbs_base = 0;
     uint32_t cnt = _dyld_image_count();
     for (uint32_t i = 0; i < cnt; i++) {
         const char *nm = _dyld_get_image_name(i);
         if (!nm) continue;
-        if (strstr(nm, "PerimeterX")) px_base = (uintptr_t)_dyld_get_image_header(i);
-        else if (strstr(nm, "FraudForce.framework/FraudForce")) ff_base = (uintptr_t)_dyld_get_image_header(i);
-        else if (strstr(nm, "TMXProfiling.framework/TMXProfiling")) tmx_base = (uintptr_t)_dyld_get_image_header(i);
+        const struct mach_header *hdr = _dyld_get_image_header(i);
+        if (hdr && hdr->filetype == MH_EXECUTE) wm_base = (uintptr_t)hdr;
+        if (strstr(nm, "PerimeterX")) px_base = (uintptr_t)hdr;
+        else if (strstr(nm, "FraudForce.framework/FraudForce")) ff_base = (uintptr_t)hdr;
+        else if (strstr(nm, "TMXProfiling.framework/TMXProfiling")) tmx_base = (uintptr_t)hdr;
+        else if (strstr(nm, "TMXBehavioSec")) bbs_base = (uintptr_t)hdr;
     }
+
+    NSUInteger wm_sz = 0, tmx_sz = 0, bbs_sz = 0, ff_sz = 0, px_sz = 0;
+    NSString *wm_hash = sha256_text_section(wm_base, &wm_sz);
+    NSString *tmx_hash = sha256_text_section(tmx_base, &tmx_sz);
+    NSString *bbs_hash = sha256_text_section(bbs_base, &bbs_sz);
+    NSString *ff_hash = sha256_text_section(ff_base, &ff_sz);
+    NSString *px_hash = sha256_text_section(px_base, &px_sz);
 
     id px5a1dc = [NSNull null];
     if (px_base) {
@@ -589,6 +560,40 @@ static void invoke_app_sdk_checks(void) {
         if (r) tmx_spx = r;
     }
 
+    // Proxy readback via CFNetwork & SCDynamicStore
+    NSDictionary *cfProxy = CFBridgingRelease(CFNetworkCopySystemProxySettings()) ?: @{};
+    NSDictionary *scProxy = CFBridgingRelease(SCDynamicStoreCopyProxies(NULL)) ?: @{};
+
+    // Network type readback (Reachability + CTTelephonyNetworkInfo + getifaddrs)
+    uint32_t reachFlags = 0;
+    SCNetworkReachabilityRef rref = SCNetworkReachabilityCreateWithName(NULL, "www.walmart.com");
+    if (rref) {
+        SCNetworkReachabilityGetFlags(rref, &reachFlags);
+        CFRelease(rref);
+    }
+    BOOL isWWAN = (reachFlags & kSCNetworkReachabilityFlagsIsWWAN) != 0;
+
+    NSDictionary *ratDict = @{};
+    NSString *dataSid = @"";
+    @try {
+        CTTelephonyNetworkInfo *tni = [[CTTelephonyNetworkInfo alloc] init];
+        ratDict = tni.serviceCurrentRadioAccessTechnology ?: @{};
+        if (@available(iOS 13.0, *)) {
+            dataSid = tni.dataServiceIdentifier ?: @"";
+        }
+    } @catch (NSException *e) {}
+
+    NSMutableArray *ifaces = [NSMutableArray array];
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) == 0 && ifap) {
+        NSMutableSet *seen = [NSMutableSet set];
+        for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
+            if (ifa->ifa_name) [seen addObject:@(ifa->ifa_name)];
+        }
+        [ifaces addObjectsFromArray:[seen allObjects]];
+        freeifaddrs(ifap);
+    }
+
     BOOL tmx_triggered = NO;
     Class tmxCls = objc_getClass("TMXProfiling");
     if (tmxCls && [tmxCls respondsToSelector:@selector(sharedInstance)]) {
@@ -598,15 +603,28 @@ static void invoke_app_sdk_checks(void) {
             tmx_triggered = YES;
             void (*fn_prof)(id, SEL, NSDictionary *, id) = (void (*)(id, SEL, NSDictionary *, id))[tmxInst methodForSelector:profSel];
             fn_prof(tmxInst, profSel, @{@"session_id": @"wmprobe-direct-check"}, ^(NSDictionary *res) {
-                probe_log(@"tmx_direct_callback", @{@"result": res ? [res description] : @"nil"});
+                probe_log(@"tmx_direct_callback", @{@"tag": tag ?: @"", @"result": res ? [res description] : @"nil"});
             });
         }
     }
 
     probe_log(@"direct_sdk_results", @{
+        @"tag": tag ?: @"",
+        @"wm_base": @(wm_base),
         @"px_base": @(px_base),
         @"ff_base": @(ff_base),
         @"tmx_base": @(tmx_base),
+        @"bbs_base": @(bbs_base),
+        @"hash_wm_text": wm_hash,
+        @"hash_wm_size": @(wm_sz),
+        @"hash_tmx_text": tmx_hash,
+        @"hash_tmx_size": @(tmx_sz),
+        @"hash_bbs_text": bbs_hash,
+        @"hash_bbs_size": @(bbs_sz),
+        @"hash_ff_text": ff_hash,
+        @"hash_ff_size": @(ff_sz),
+        @"hash_px_text": px_hash,
+        @"hash_px_size": @(px_sz),
         @"px_sub_5A1DC": px5a1dc,
         @"ff_cofoSymbolZeroTwo": ff_cofo02,
         @"ff_debug_12b78": ff_dbg,
@@ -614,6 +632,14 @@ static void invoke_app_sdk_checks(void) {
         @"ff_blackbox_len": @(ff_bb.length),
         @"ff_blackbox_prefix": ff_bb.length > 24 ? [ff_bb substringToIndex:24] : ff_bb,
         @"tmx_spx_7d960": tmx_spx,
+        @"cf_proxy_http_enable": cfProxy[@"HTTPEnable"] ?: @(0),
+        @"cf_proxy_https_enable": cfProxy[@"HTTPSEnable"] ?: @(0),
+        @"sc_proxy_http_enable": scProxy[@"HTTPEnable"] ?: @(0),
+        @"net_reach_flags": @(reachFlags),
+        @"net_is_wwan": @(isWWAN),
+        @"net_ct_rat": ratDict,
+        @"net_ct_data_sid": dataSid,
+        @"net_ifaces": ifaces,
         @"tmx_profile_triggered": @(tmx_triggered)
     });
 }
@@ -656,20 +682,6 @@ static void wmprobe_init(void) {
         if (mf) orig_fileExists = (BOOL (*)(id, SEL, NSString *))method_setImplementation(mf, (IMP)hook_fileExists);
     }
 
-    Class sessCls = objc_getClass("NSURLSession");
-    if (sessCls) {
-        Method m1 = class_getInstanceMethod(sessCls, @selector(dataTaskWithRequest:));
-        if (m1) orig_dataTask = (id (*)(id, SEL, NSURLRequest *))method_setImplementation(m1, (IMP)hook_dataTask);
-        Method m1u = class_getInstanceMethod(sessCls, @selector(dataTaskWithURL:));
-        if (m1u) orig_dataTaskURL = (id (*)(id, SEL, NSURL *))method_setImplementation(m1u, (IMP)hook_dataTaskURL);
-        Method m2 = class_getInstanceMethod(sessCls, @selector(dataTaskWithRequest:completionHandler:));
-        if (m2) orig_dataTaskCH = (id (*)(id, SEL, NSURLRequest *, id))method_setImplementation(m2, (IMP)hook_dataTaskCH);
-        Method m3 = class_getInstanceMethod(sessCls, @selector(uploadTaskWithRequest:fromData:));
-        if (m3) orig_uploadData = (id (*)(id, SEL, NSURLRequest *, NSData *))method_setImplementation(m3, (IMP)hook_uploadData);
-        Method m4 = class_getInstanceMethod(sessCls, @selector(uploadTaskWithRequest:fromData:completionHandler:));
-        if (m4) orig_uploadDataCH = (id (*)(id, SEL, NSURLRequest *, NSData *, id))method_setImplementation(m4, (IMP)hook_uploadDataCH);
-    }
-
     Class appCls = objc_getClass("UIApplication");
     if (appCls) {
         Method me = class_getInstanceMethod(appCls, @selector(sendEvent:));
@@ -680,12 +692,6 @@ static void wmprobe_init(void) {
     if (cmCls) {
         Method mdm = class_getInstanceMethod(cmCls, @selector(startDeviceMotionUpdatesToQueue:withHandler:));
         if (mdm) orig_startDM = (void (*)(id, SEL, NSOperationQueue *, CMDeviceMotionHandler))method_setImplementation(mdm, (IMP)hook_startDM);
-    }
-
-    Class wkCls = objc_getClass("WKWebView");
-    if (wkCls) {
-        Method mw = class_getInstanceMethod(wkCls, @selector(loadRequest:));
-        if (mw) orig_wk_load = (id (*)(id, SEL, NSURLRequest *))method_setImplementation(mw, (IMP)hook_wk_load);
     }
 
     Class ffCls = objc_getClass("FraudForce");
@@ -715,6 +721,9 @@ static void wmprobe_init(void) {
     }];
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        invoke_app_sdk_checks();
+        invoke_app_sdk_checks(@"t5");
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        invoke_app_sdk_checks(@"t15");
     });
 }

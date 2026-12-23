@@ -9,6 +9,6 @@ TWEAK_NAME = wmprobe
 
 wmprobe_FILES = wmprobe.m
 wmprobe_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-function -O2
-wmprobe_FRAMEWORKS = Foundation UIKit CoreGraphics CoreMotion CoreLocation WebKit Security CFNetwork SystemConfiguration
+wmprobe_FRAMEWORKS = Foundation UIKit CoreGraphics CoreMotion CoreLocation Security CFNetwork SystemConfiguration CoreTelephony
 
 include $(THEOS_MAKE_PATH)/tweak.mk
