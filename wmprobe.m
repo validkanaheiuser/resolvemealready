@@ -7,7 +7,11 @@
 #import <dlfcn.h>
 #import <sys/stat.h>
 #import <sys/socket.h>
+#import <sys/sysctl.h>
 #import <netinet/in.h>
+#import <ifaddrs.h>
+#import <net/if.h>
+#import <arpa/inet.h>
 #import <unistd.h>
 #import <fcntl.h>
 #import <string.h>
@@ -19,6 +23,7 @@ typedef void (*MSHookFunction_t)(void *sym, void *rep, void **orig);
 static MSHookFunction_t g_MSHook = NULL;
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_log_fd = -1;
+static __thread int g_in_probe = 0;
 
 static void probe_log(NSString *kind, NSDictionary *data) {
     if (!kind) return;
@@ -43,13 +48,23 @@ static void probe_log(NSString *kind, NSDictionary *data) {
     pthread_mutex_unlock(&g_log_lock);
 }
 
+static const char *(*orig_dladdr_caller_safe)(const void *, Dl_info *) = NULL;
+static int (*orig_dladdr)(const void *, Dl_info *) = NULL;
+
 static const char *caller_image(void *ra) {
     Dl_info info;
-    if (dladdr(ra, &info) && info.dli_fname) {
+    int r = orig_dladdr ? orig_dladdr(ra, &info) : dladdr(ra, &info);
+    if (r && info.dli_fname) {
         const char *slash = strrchr(info.dli_fname, '/');
         return slash ? slash + 1 : info.dli_fname;
     }
     return "unknown";
+}
+
+static bool is_sdk_or_app_caller(const char *c) {
+    if (!c) return false;
+    return (strstr(c, "FraudForce") || strstr(c, "TMX") || strstr(c, "BehavioSec") ||
+            strstr(c, "PerimeterX") || strstr(c, "Walmart"));
 }
 
 static bool is_jb_path(const char *p) {
@@ -59,7 +74,7 @@ static bool is_jb_path(const char *p) {
         "jbroot", "/var/jb", "dopamine", "Dopamine", "ellekit", "Substrate",
         "substrate", "TweakInject", "/bin/bash", "/usr/sbin/sshd", "/etc/apt",
         "/var/lib/apt", "dpkg", "jailbreak", "procursus", "SSLKillSwitch",
-        "wmprobe", "wmhook", "wmfarmd", "frida"
+        "wmprobe", "wmhook", "wmfarmd", "frida", "roothide"
     };
     for (size_t i = 0; i < sizeof(tokens)/sizeof(tokens[0]); i++) {
         if (strstr(p, tokens[i])) return true;
@@ -71,13 +86,13 @@ static bool is_jb_path(const char *p) {
 static int (*orig_stat)(const char *, struct stat *) = NULL;
 static int hook_stat(const char *path, struct stat *st) {
     int r = orig_stat(path, st);
-    if (is_jb_path(path)) {
-        probe_log(@"fs_probe", @{
-            @"fn": @"stat",
-            @"path": path ? @(path) : @"",
-            @"ret": @(r),
-            @"caller": @(caller_image(__builtin_return_address(0)))
-        });
+    if (!g_in_probe && is_jb_path(path)) {
+        g_in_probe = 1;
+        const char *c = caller_image(__builtin_return_address(0));
+        if (is_sdk_or_app_caller(c)) {
+            probe_log(@"fs_probe", @{@"fn": @"stat", @"path": @(path), @"ret": @(r), @"caller": @(c)});
+        }
+        g_in_probe = 0;
     }
     return r;
 }
@@ -85,13 +100,13 @@ static int hook_stat(const char *path, struct stat *st) {
 static int (*orig_lstat)(const char *, struct stat *) = NULL;
 static int hook_lstat(const char *path, struct stat *st) {
     int r = orig_lstat(path, st);
-    if (is_jb_path(path)) {
-        probe_log(@"fs_probe", @{
-            @"fn": @"lstat",
-            @"path": path ? @(path) : @"",
-            @"ret": @(r),
-            @"caller": @(caller_image(__builtin_return_address(0)))
-        });
+    if (!g_in_probe && is_jb_path(path)) {
+        g_in_probe = 1;
+        const char *c = caller_image(__builtin_return_address(0));
+        if (is_sdk_or_app_caller(c)) {
+            probe_log(@"fs_probe", @{@"fn": @"lstat", @"path": @(path), @"ret": @(r), @"caller": @(c)});
+        }
+        g_in_probe = 0;
     }
     return r;
 }
@@ -99,13 +114,13 @@ static int hook_lstat(const char *path, struct stat *st) {
 static int (*orig_access)(const char *, int) = NULL;
 static int hook_access(const char *path, int mode) {
     int r = orig_access(path, mode);
-    if (is_jb_path(path)) {
-        probe_log(@"fs_probe", @{
-            @"fn": @"access",
-            @"path": path ? @(path) : @"",
-            @"ret": @(r),
-            @"caller": @(caller_image(__builtin_return_address(0)))
-        });
+    if (!g_in_probe && is_jb_path(path)) {
+        g_in_probe = 1;
+        const char *c = caller_image(__builtin_return_address(0));
+        if (is_sdk_or_app_caller(c)) {
+            probe_log(@"fs_probe", @{@"fn": @"access", @"path": @(path), @"ret": @(r), @"caller": @(c)});
+        }
+        g_in_probe = 0;
     }
     return r;
 }
@@ -113,13 +128,13 @@ static int hook_access(const char *path, int mode) {
 static FILE *(*orig_fopen)(const char *, const char *) = NULL;
 static FILE *hook_fopen(const char *path, const char *mode) {
     FILE *f = orig_fopen(path, mode);
-    if (is_jb_path(path)) {
-        probe_log(@"fs_probe", @{
-            @"fn": @"fopen",
-            @"path": path ? @(path) : @"",
-            @"ret": @(f != NULL ? 1 : 0),
-            @"caller": @(caller_image(__builtin_return_address(0)))
-        });
+    if (!g_in_probe && is_jb_path(path)) {
+        g_in_probe = 1;
+        const char *c = caller_image(__builtin_return_address(0));
+        if (is_sdk_or_app_caller(c)) {
+            probe_log(@"fs_probe", @{@"fn": @"fopen", @"path": @(path), @"ret": @(f != NULL ? 1 : 0), @"caller": @(c)});
+        }
+        g_in_probe = 0;
     }
     return f;
 }
@@ -127,32 +142,158 @@ static FILE *hook_fopen(const char *path, const char *mode) {
 static int (*orig_bind)(int, const struct sockaddr *, socklen_t) = NULL;
 static int hook_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
     int r = orig_bind(sockfd, addr, addrlen);
-    if (addr && addr->sa_family == AF_INET) {
+    if (!g_in_probe && addr && addr->sa_family == AF_INET) {
         const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
         uint16_t port = ntohs(sin->sin_port);
         if (port == 22) {
+            g_in_probe = 1;
             probe_log(@"bind22", @{
                 @"port": @(22),
                 @"ret": @(r),
                 @"errno": @(errno),
                 @"caller": @(caller_image(__builtin_return_address(0)))
             });
+            g_in_probe = 0;
         }
     }
     return r;
+}
+
+// --- Real empirical _dyld_image_count / _dyld_get_image_name / dladdr / sysctl / getifaddrs / proxy observers ---
+static uint32_t (*orig_dyld_count)(void) = NULL;
+static uint32_t hook_dyld_count(void) {
+    uint32_t r = orig_dyld_count();
+    if (!g_in_probe) {
+        g_in_probe = 1;
+        const char *c = caller_image(__builtin_return_address(0));
+        if (is_sdk_or_app_caller(c)) {
+            probe_log(@"dyld_scan", @{@"fn": @"_dyld_image_count", @"ret": @(r), @"caller": @(c)});
+        }
+        g_in_probe = 0;
+    }
+    return r;
+}
+
+static const char *(*orig_dyld_name)(uint32_t) = NULL;
+static const char *hook_dyld_name(uint32_t idx) {
+    const char *r = orig_dyld_name(idx);
+    if (!g_in_probe && r && is_jb_path(r)) {
+        g_in_probe = 1;
+        const char *c = caller_image(__builtin_return_address(0));
+        if (is_sdk_or_app_caller(c)) {
+            probe_log(@"dyld_jb_seen_by_sdk", @{@"idx": @(idx), @"image": @(r), @"caller": @(c)});
+        }
+        g_in_probe = 0;
+    }
+    return r;
+}
+
+static int hook_dladdr(const void *addr, Dl_info *info) {
+    int r = orig_dladdr(addr, info);
+    if (!g_in_probe) {
+        g_in_probe = 1;
+        const char *c = caller_image(__builtin_return_address(0));
+        if (is_sdk_or_app_caller(c)) {
+            const char *fname = (r && info && info->dli_fname) ? info->dli_fname : "(null)";
+            if (r == 0 || is_jb_path(fname)) {
+                probe_log(@"dladdr_probe", @{
+                    @"caller": @(c),
+                    @"ret": @(r),
+                    @"fname": @(fname),
+                    @"sname": (r && info && info->dli_sname) ? @(info->dli_sname) : @""
+                });
+            }
+        }
+        g_in_probe = 0;
+    }
+    return r;
+}
+
+static int (*orig_sysctl)(int *, u_int, void *, size_t *, void *, size_t) = NULL;
+static int hook_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+    int r = orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen);
+    if (!g_in_probe && name && namelen >= 3 && name[0] == CTL_KERN && name[1] == KERN_PROC) {
+        g_in_probe = 1;
+        const char *c = caller_image(__builtin_return_address(0));
+        if (is_sdk_or_app_caller(c)) {
+            probe_log(@"sysctl_proc", @{
+                @"sub": @(name[2]),
+                @"namelen": @(namelen),
+                @"ret": @(r),
+                @"bytes": oldlenp ? @(*oldlenp) : @(0),
+                @"caller": @(c)
+            });
+        }
+        g_in_probe = 0;
+    }
+    return r;
+}
+
+static int (*orig_getifaddrs)(struct ifaddrs **) = NULL;
+static int hook_getifaddrs(struct ifaddrs **ifap) {
+    int r = orig_getifaddrs(ifap);
+    if (!g_in_probe && r == 0 && ifap && *ifap) {
+        g_in_probe = 1;
+        const char *c = caller_image(__builtin_return_address(0));
+        if (is_sdk_or_app_caller(c)) {
+            NSMutableSet *utuns = [NSMutableSet set];
+            NSMutableSet *ifnames = [NSMutableSet set];
+            for (struct ifaddrs *ifa = *ifap; ifa; ifa = ifa->ifa_next) {
+                if (ifa->ifa_name) {
+                    [ifnames addObject:@(ifa->ifa_name)];
+                    if (strncmp(ifa->ifa_name, "utun", 4) == 0 ||
+                        strncmp(ifa->ifa_name, "ppp", 3) == 0 ||
+                        strncmp(ifa->ifa_name, "ipsec", 5) == 0) {
+                        [utuns addObject:@(ifa->ifa_name)];
+                    }
+                }
+            }
+            probe_log(@"getifaddrs_sdk", @{
+                @"caller": @(c),
+                @"tunnels": [utuns allObjects],
+                @"ifaces_count": @(ifnames.count)
+            });
+        }
+        g_in_probe = 0;
+    }
+    return r;
+}
+
+static CFDictionaryRef (*orig_CFNetworkCopySystemProxySettings)(void) = NULL;
+static CFDictionaryRef hook_CFNetworkCopySystemProxySettings(void) {
+    CFDictionaryRef d = orig_CFNetworkCopySystemProxySettings();
+    if (!g_in_probe) {
+        g_in_probe = 1;
+        const char *c = caller_image(__builtin_return_address(0));
+        if (is_sdk_or_app_caller(c)) {
+            NSDictionary *nsd = (__bridge NSDictionary *)d;
+            probe_log(@"sys_proxy_read", @{
+                @"fn": @"CFNetworkCopySystemProxySettings",
+                @"caller": @(c),
+                @"HTTPEnable": nsd[@"HTTPEnable"] ?: @(0),
+                @"HTTPProxy": nsd[@"HTTPProxy"] ?: @"",
+                @"HTTPPort": nsd[@"HTTPPort"] ?: @(0),
+                @"HTTPSEnable": nsd[@"HTTPSEnable"] ?: @(0)
+            });
+        }
+        g_in_probe = 0;
+    }
+    return d;
 }
 
 // --- NSFileManager passive JB path observer ---
 static BOOL (*orig_fileExists)(id, SEL, NSString *) = NULL;
 static BOOL hook_fileExists(id self, SEL _cmd, NSString *path) {
     BOOL r = orig_fileExists(self, _cmd, path);
-    if (path && is_jb_path(path.UTF8String)) {
+    if (!g_in_probe && path && is_jb_path(path.UTF8String)) {
+        g_in_probe = 1;
         probe_log(@"fs_probe", @{
             @"fn": @"fileExistsAtPath:",
             @"path": path,
             @"ret": @(r),
             @"caller": @(caller_image(__builtin_return_address(0)))
         });
+        g_in_probe = 0;
     }
     return r;
 }
@@ -243,38 +384,7 @@ static void hook_sendEvent(id self, SEL _cmd, UIEvent *event) {
     orig_sendEvent(self, _cmd, event);
 }
 
-// --- CoreMotion passive observer (throttled 1 Hz) ---
-static double g_last_accel_log = 0;
-static CMAccelerometerData *(*orig_accelData)(id, SEL) = NULL;
-static CMAccelerometerData *hook_accelData(id self, SEL _cmd) {
-    CMAccelerometerData *d = orig_accelData(self, _cmd);
-    if (d) {
-        double now = CACurrentMediaTime();
-        if (now - g_last_accel_log >= 1.0) {
-            g_last_accel_log = now;
-            CMAcceleration a = d.acceleration;
-            probe_log(@"motion_accel", @{@"x": @(a.x), @"y": @(a.y), @"z": @(a.z)});
-        }
-    }
-    return d;
-}
-
-static double g_last_gyro_log = 0;
-static CMGyroData *(*orig_gyroData)(id, SEL) = NULL;
-static CMGyroData *hook_gyroData(id self, SEL _cmd) {
-    CMGyroData *d = orig_gyroData(self, _cmd);
-    if (d) {
-        double now = CACurrentMediaTime();
-        if (now - g_last_gyro_log >= 1.0) {
-            g_last_gyro_log = now;
-            CMRotationRate r = d.rotationRate;
-            probe_log(@"motion_gyro", @{@"x": @(r.x), @"y": @(r.y), @"z": @(r.z)});
-        }
-    }
-    return d;
-}
-
-// --- FraudForce & TMXProfiling observers ---
+// --- FraudForce & FFMClassOneFour passive observers ---
 static NSString *(*orig_ff_blackbox)(id, SEL) = NULL;
 static NSString *hook_ff_blackbox(id self, SEL _cmd) {
     NSString *bb = orig_ff_blackbox(self, _cmd);
@@ -286,26 +396,19 @@ static NSString *hook_ff_blackbox(id self, SEL _cmd) {
     return bb;
 }
 
-static id (*orig_tmx_profile)(id, SEL, NSDictionary *, id) = NULL;
-static id hook_tmx_profile(id self, SEL _cmd, NSDictionary *opts, id cb) {
-    probe_log(@"tmx_profile_call", @{
-        @"keys": opts ? opts.allKeys : @[]
-    });
-    return orig_tmx_profile(self, _cmd, opts, cb);
-}
-
 static void check_dyld_and_detectors(NSString *stage) {
-    uint32_t cnt = _dyld_image_count();
+    g_in_probe = 1;
+    uint32_t cnt = orig_dyld_count ? orig_dyld_count() : _dyld_image_count();
     NSMutableArray *hits = [NSMutableArray array];
     for (uint32_t i = 0; i < cnt; i++) {
-        const char *nm = _dyld_get_image_name(i);
+        const char *nm = orig_dyld_name ? orig_dyld_name(i) : _dyld_get_image_name(i);
         if (nm && is_jb_path(nm)) {
             [hits addObject:@(nm)];
         }
     }
     id pxRes = [NSNull null];
     for (uint32_t i = 0; i < cnt; i++) {
-        const char *nm = _dyld_get_image_name(i);
+        const char *nm = orig_dyld_name ? orig_dyld_name(i) : _dyld_get_image_name(i);
         if (nm && strstr(nm, "PerimeterX_SDK")) {
             const struct mach_header *hdr = _dyld_get_image_header(i);
             if (hdr) {
@@ -315,12 +418,19 @@ static void check_dyld_and_detectors(NSString *stage) {
             break;
         }
     }
+    // Also read live system proxy settings directly
+    NSDictionary *proxyDict = nil;
+    if (orig_CFNetworkCopySystemProxySettings) {
+        proxyDict = (__bridge_transfer NSDictionary *)orig_CFNetworkCopySystemProxySettings();
+    }
     probe_log(@"env_snapshot", @{
         @"stage": stage,
         @"dyld_visible_count": @(cnt),
         @"dyld_jb_hits": hits,
-        @"px_0x5a1dc_ret": pxRes
+        @"px_0x5a1dc_ret": pxRes,
+        @"system_proxy": proxyDict ?: @{}
     });
+    g_in_probe = 0;
 }
 
 __attribute__((constructor))
@@ -340,6 +450,13 @@ static void wmprobe_init(void) {
         g_MSHook((void *)access, (void *)hook_access, (void **)&orig_access);
         g_MSHook((void *)fopen, (void *)hook_fopen, (void **)&orig_fopen);
         g_MSHook((void *)bind, (void *)hook_bind, (void **)&orig_bind);
+        g_MSHook((void *)_dyld_image_count, (void *)hook_dyld_count, (void **)&orig_dyld_count);
+        g_MSHook((void *)_dyld_get_image_name, (void *)hook_dyld_name, (void **)&orig_dyld_name);
+        g_MSHook((void *)dladdr, (void *)hook_dladdr, (void **)&orig_dladdr);
+        g_MSHook((void *)sysctl, (void *)hook_sysctl, (void **)&orig_sysctl);
+        g_MSHook((void *)getifaddrs, (void *)hook_getifaddrs, (void **)&orig_getifaddrs);
+        void *cfp = dlsym(RTLD_DEFAULT, "CFNetworkCopySystemProxySettings");
+        if (cfp) g_MSHook(cfp, (void *)hook_CFNetworkCopySystemProxySettings, (void **)&orig_CFNetworkCopySystemProxySettings);
     }
 
     Class fmCls = objc_getClass("NSFileManager");
@@ -366,24 +483,10 @@ static void wmprobe_init(void) {
         if (me) orig_sendEvent = (void (*)(id, SEL, UIEvent *))method_setImplementation(me, (IMP)hook_sendEvent);
     }
 
-    Class cmCls = objc_getClass("CMMotionManager");
-    if (cmCls) {
-        Method ma = class_getInstanceMethod(cmCls, @selector(accelerometerData));
-        if (ma) orig_accelData = (CMAccelerometerData *(*)(id, SEL))method_setImplementation(ma, (IMP)hook_accelData);
-        Method mg = class_getInstanceMethod(cmCls, @selector(gyroData));
-        if (mg) orig_gyroData = (CMGyroData *(*)(id, SEL))method_setImplementation(mg, (IMP)hook_gyroData);
-    }
-
     Class ffCls = objc_getClass("FraudForce");
     if (ffCls) {
         Method mbb = class_getClassMethod(ffCls, @selector(blackbox));
         if (mbb) orig_ff_blackbox = (NSString *(*)(id, SEL))method_setImplementation(mbb, (IMP)hook_ff_blackbox);
-    }
-
-    Class tmxCls = objc_getClass("TMXProfiling");
-    if (tmxCls) {
-        Method mt = class_getInstanceMethod(tmxCls, @selector(profileDeviceUsing:callbackBlock:));
-        if (mt) orig_tmx_profile = (id (*)(id, SEL, NSDictionary *, id))method_setImplementation(mt, (IMP)hook_tmx_profile);
     }
 
     [[NSNotificationCenter defaultCenter] addObserverForName:UITextFieldTextDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
@@ -402,5 +505,10 @@ static void wmprobe_init(void) {
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         check_dyld_and_detectors(@"t+3s");
+        Class ff = objc_getClass("FraudForce");
+        if (ff) {
+            NSString *bb = [ff performSelector:@selector(blackbox)];
+            probe_log(@"fraudforce_blackbox_t3s", @{@"len": @(bb.length), @"prefix": bb.length > 24 ? [bb substringToIndex:24] : (bb ?: @""), @"value": bb ?: @""});
+        }
     });
 }
