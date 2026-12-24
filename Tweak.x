@@ -497,15 +497,6 @@ static NSString *hook_ff_blackbox(id self, SEL _cmd) {
     return bb;
 }
 
-static NSSet *(*orig_keysOfEntries)(id, SEL, NSEnumerationOptions, id) = NULL;
-static NSSet *hook_keysOfEntries(id self, SEL _cmd, NSEnumerationOptions opts, id pred) {
-    NSSet *res = orig_keysOfEntries(self, _cmd, (opts & ~NSEnumerationConcurrent), pred);
-    if (res.count > 0 && [self isKindOfClass:[NSDictionary class]] && [(NSDictionary *)self count] == 5) {
-        probe_log(@"dict_pred_nonempty", @{@"res": [res allObjects] ?: @[]});
-    }
-    return res;
-}
-
 static id (*orig_tmx_profile)(id, SEL, NSDictionary *, id) = NULL;
 static id hook_tmx_profile(id self, SEL _cmd, NSDictionary *opts, id cb) {
     probe_log(@"tmx_profile_call", @{@"keys": opts ? opts.allKeys : @[]});
@@ -599,18 +590,6 @@ static void invoke_app_sdk_checks(NSString *tag) {
     }
 
     BOOL tmx_triggered = NO;
-    const char *ndClasses[] = {"NSDictionary", "__NSDictionaryI", "__NSDictionaryM", "__NSSingleEntryDictionaryI"};
-    for (int ci = 0; ci < 4; ci++) {
-        Class ndCls = objc_getClass(ndClasses[ci]);
-        if (ndCls) {
-            Method mk = class_getInstanceMethod(ndCls, @selector(keysOfEntriesWithOptions:passingTest:));
-            if (mk && method_getImplementation(mk) != (IMP)hook_keysOfEntries) {
-                IMP prev = method_setImplementation(mk, (IMP)hook_keysOfEntries);
-                if (!orig_keysOfEntries) orig_keysOfEntries = (NSSet *(*)(id, SEL, NSEnumerationOptions, id))prev;
-            }
-        }
-    }
-
     Class tmxCls = objc_getClass("TMXProfiling");
     if (tmxCls && [tmxCls respondsToSelector:@selector(sharedInstance)]) {
         id tmxInst = [tmxCls performSelector:@selector(sharedInstance)];
@@ -869,18 +848,6 @@ static void install_crash_probes(void) {
     if (ffCls) {
         Method mbb = class_getClassMethod(ffCls, @selector(blackbox));
         if (mbb) orig_ff_blackbox = (NSString *(*)(id, SEL))method_setImplementation(mbb, (IMP)hook_ff_blackbox);
-    }
-
-    const char *ndClasses[] = {"NSDictionary", "__NSDictionaryI", "__NSDictionaryM", "__NSSingleEntryDictionaryI"};
-    for (int ci = 0; ci < 4; ci++) {
-        Class ndCls = objc_getClass(ndClasses[ci]);
-        if (ndCls) {
-            Method mk = class_getInstanceMethod(ndCls, @selector(keysOfEntriesWithOptions:passingTest:));
-            if (mk && method_getImplementation(mk) != (IMP)hook_keysOfEntries) {
-                IMP prev = method_setImplementation(mk, (IMP)hook_keysOfEntries);
-                if (!orig_keysOfEntries) orig_keysOfEntries = (NSSet *(*)(id, SEL, NSEnumerationOptions, id))prev;
-            }
-        }
     }
 
     Class tmxCls = objc_getClass("TMXProfiling");
