@@ -743,7 +743,6 @@ static void wipe_walmart_keychain_if_requested(void) {
 }
 
 static void crash_sig_handler(int sig, siginfo_t *info, void *uap) {
-    (void)uap;
     void *frames[16];
     int n = backtrace(frames, 16);
     NSMutableArray *bt = [NSMutableArray array];
@@ -758,10 +757,21 @@ static void crash_sig_handler(int sig, siginfo_t *info, void *uap) {
             [bt addObject:[NSString stringWithFormat:@"%p", frames[i]]];
         }
     }
+    ucontext_t *uc = (ucontext_t *)uap;
+    NSMutableDictionary *regs = [NSMutableDictionary dictionary];
+    if (uc && uc->uc_mcontext) {
+        regs[@"x0"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)uc->uc_mcontext->__ss.__x[0]];
+        regs[@"x1"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)uc->uc_mcontext->__ss.__x[1]];
+        regs[@"x2"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)uc->uc_mcontext->__ss.__x[2]];
+        regs[@"x8"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)uc->uc_mcontext->__ss.__x[8]];
+        regs[@"pc"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)uc->uc_mcontext->__ss.__pc];
+        regs[@"lr"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)uc->uc_mcontext->__ss.__lr];
+    }
     probe_log(@"crash_signal", @{
         @"sig": @(sig),
         @"code": @(info ? info->si_code : 0),
         @"addr": info ? [NSString stringWithFormat:@"%p", info->si_addr] : @"0x0",
+        @"regs": regs,
         @"bt": bt
     });
     signal(sig, SIG_DFL);
