@@ -598,10 +598,16 @@ static void invoke_app_sdk_checks(NSString *tag) {
     }
 
     BOOL tmx_triggered = NO;
-    Class ndCls = objc_getClass("NSDictionary");
-    if (ndCls) {
-        Method mk = class_getInstanceMethod(ndCls, @selector(keysOfEntriesWithOptions:passingTest:));
-        if (mk) orig_keysOfEntries = (NSSet *(*)(id, SEL, NSEnumerationOptions, id))method_setImplementation(mk, (IMP)hook_keysOfEntries);
+    const char *ndClasses[] = {"NSDictionary", "__NSDictionaryI", "__NSDictionaryM", "__NSSingleEntryDictionaryI"};
+    for (int ci = 0; ci < 4; ci++) {
+        Class ndCls = objc_getClass(ndClasses[ci]);
+        if (ndCls) {
+            Method mk = class_getInstanceMethod(ndCls, @selector(keysOfEntriesWithOptions:passingTest:));
+            if (mk && method_getImplementation(mk) != (IMP)hook_keysOfEntries) {
+                IMP prev = method_setImplementation(mk, (IMP)hook_keysOfEntries);
+                if (!orig_keysOfEntries) orig_keysOfEntries = (NSSet *(*)(id, SEL, NSEnumerationOptions, id))prev;
+            }
+        }
     }
 
     Class tmxCls = objc_getClass("TMXProfiling");
@@ -864,10 +870,16 @@ static void install_crash_probes(void) {
         if (mbb) orig_ff_blackbox = (NSString *(*)(id, SEL))method_setImplementation(mbb, (IMP)hook_ff_blackbox);
     }
 
-    Class ndCls = objc_getClass("NSDictionary");
-    if (ndCls) {
-        Method mk = class_getInstanceMethod(ndCls, @selector(keysOfEntriesWithOptions:passingTest:));
-        if (mk) orig_keysOfEntries = (NSSet *(*)(id, SEL, NSEnumerationOptions, id))method_setImplementation(mk, (IMP)hook_keysOfEntries);
+    const char *ndClasses[] = {"NSDictionary", "__NSDictionaryI", "__NSDictionaryM", "__NSSingleEntryDictionaryI"};
+    for (int ci = 0; ci < 4; ci++) {
+        Class ndCls = objc_getClass(ndClasses[ci]);
+        if (ndCls) {
+            Method mk = class_getInstanceMethod(ndCls, @selector(keysOfEntriesWithOptions:passingTest:));
+            if (mk && method_getImplementation(mk) != (IMP)hook_keysOfEntries) {
+                IMP prev = method_setImplementation(mk, (IMP)hook_keysOfEntries);
+                if (!orig_keysOfEntries) orig_keysOfEntries = (NSSet *(*)(id, SEL, NSEnumerationOptions, id))prev;
+            }
+        }
     }
 
     Class tmxCls = objc_getClass("TMXProfiling");
