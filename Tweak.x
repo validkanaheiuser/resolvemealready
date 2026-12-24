@@ -764,8 +764,8 @@ static void crash_sig_handler(int sig, siginfo_t *info, void *uap) {
         regs[@"x1"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)uc->uc_mcontext->__ss.__x[1]];
         regs[@"x2"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)uc->uc_mcontext->__ss.__x[2]];
         regs[@"x8"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)uc->uc_mcontext->__ss.__x[8]];
-        regs[@"pc"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)uc->uc_mcontext->__ss.__pc];
-        regs[@"lr"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)uc->uc_mcontext->__ss.__lr];
+        regs[@"pc"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)arm_thread_state64_get_pc(uc->uc_mcontext->__ss)];
+        regs[@"lr"] = [NSString stringWithFormat:@"0x%llx", (unsigned long long)arm_thread_state64_get_lr(uc->uc_mcontext->__ss)];
     }
     probe_log(@"crash_signal", @{
         @"sig": @(sig),
