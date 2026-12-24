@@ -499,7 +499,11 @@ static NSString *hook_ff_blackbox(id self, SEL _cmd) {
 
 static NSSet *(*orig_keysOfEntries)(id, SEL, NSEnumerationOptions, id) = NULL;
 static NSSet *hook_keysOfEntries(id self, SEL _cmd, NSEnumerationOptions opts, id pred) {
-    return orig_keysOfEntries(self, _cmd, (opts & ~NSEnumerationConcurrent), pred);
+    NSSet *res = orig_keysOfEntries(self, _cmd, (opts & ~NSEnumerationConcurrent), pred);
+    if (res.count > 0 && [self isKindOfClass:[NSDictionary class]] && [(NSDictionary *)self count] == 5) {
+        probe_log(@"dict_pred_nonempty", @{@"res": [res allObjects] ?: @[]});
+    }
+    return res;
 }
 
 static id (*orig_tmx_profile)(id, SEL, NSDictionary *, id) = NULL;
