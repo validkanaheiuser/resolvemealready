@@ -26,6 +26,13 @@
 #import <errno.h>
 #import <pthread.h>
 #import <math.h>
+#import <mach/mach_time.h>
+
+@interface SBLockScreenManager : NSObject
++ (instancetype)sharedInstanceIfExists;
+- (BOOL)isUILocked;
+- (BOOL)unlockUIFromSource:(int)source withOptions:(NSDictionary *)options;
+@end
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_log_fd = -1;
 static __thread int g_in_probe = 0;
@@ -608,32 +615,53 @@ static void invoke_app_sdk_checks(NSString *tag) {
     });
 }
 
+static void send_hid_home_key(void) {
+    static void *(*p_client_create)(CFAllocatorRef) = NULL;
+    static void (*p_client_dispatch)(void *, void *) = NULL;
+    static void *(*p_kb_event)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, Boolean, uint32_t) = NULL;
+    static void *s_client = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+        if (h) {
+            p_client_create = (void *(*)(CFAllocatorRef))dlsym(h, "IOHIDEventSystemClientCreate");
+            p_client_dispatch = (void (*)(void *, void *))dlsym(h, "IOHIDEventSystemClientDispatchEvent");
+            p_kb_event = (void *(*)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, Boolean, uint32_t))dlsym(h, "IOHIDEventCreateKeyboardEvent");
+            if (p_client_create) s_client = p_client_create(kCFAllocatorDefault);
+        }
+    });
+    if (!s_client || !p_client_dispatch || !p_kb_event) return;
+    void *down = p_kb_event(kCFAllocatorDefault, mach_absolute_time(), 0x0C, 0x40, true, 0);
+    if (down) {
+        p_client_dispatch(s_client, down);
+        CFRelease((CFTypeRef)down);
+    }
+    usleep(25000);
+    void *up = p_kb_event(kCFAllocatorDefault, mach_absolute_time(), 0x0C, 0x40, false, 0);
+    if (up) {
+        p_client_dispatch(s_client, up);
+        CFRelease((CFTypeRef)up);
+    }
+}
+
 static void springboard_auto_unlock_loop(void) {
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), (uint64_t)(3 * NSEC_PER_SEC), (uint64_t)(0.5 * NSEC_PER_SEC));
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), (uint64_t)(3 * NSEC_PER_SEC), (uint64_t)(0.5 * NSEC_PER_SEC));
     dispatch_source_set_event_handler(timer, ^{
-        typedef id (*get_cls_fn)(const char *);
-        typedef SEL (*reg_sel_fn)(const char *);
-        get_cls_fn p_getClass = (get_cls_fn)dlsym(RTLD_DEFAULT, "objc_getClass");
-        reg_sel_fn p_regSel = (reg_sel_fn)dlsym(RTLD_DEFAULT, "sel_registerName");
-        void *p_msgSend = dlsym(RTLD_DEFAULT, "objc_msgSend");
-        if (!p_getClass || !p_regSel || !p_msgSend) return;
+        @try {
+            Class lsCls = NSClassFromString(@"SBLockScreenManager");
+            if (!lsCls || ![lsCls respondsToSelector:@selector(sharedInstanceIfExists)]) return;
+            SBLockScreenManager *lsMgr = [lsCls sharedInstanceIfExists];
+            if (!lsMgr || ![lsMgr respondsToSelector:@selector(isUILocked)]) return;
+            if (![lsMgr isUILocked]) return;
 
-        id lsCls = p_getClass("SBLockScreenManager");
-        if (!lsCls) return;
-        id lsMgr = ((id (*)(id, SEL))p_msgSend)(lsCls, p_regSel("sharedInstanceIfExists"));
-        if (!lsMgr) return;
-        BOOL locked = ((BOOL (*)(id, SEL))p_msgSend)(lsMgr, p_regSel("isUILocked"));
-        if (!locked) return;
-
-        id uiCls = p_getClass("SBUIController");
-        if (uiCls) {
-            id uiCtrl = ((id (*)(id, SEL))p_msgSend)(uiCls, p_regSel("sharedInstanceIfExists"));
-            if (uiCtrl) {
-                ((void (*)(id, SEL))p_msgSend)(uiCtrl, p_regSel("handleHomeButtonSinglePressUp"));
+            send_hid_home_key();
+            if ([lsMgr respondsToSelector:@selector(unlockUIFromSource:withOptions:)]) {
+                [lsMgr unlockUIFromSource:17 withOptions:nil];
             }
+        } @catch (NSException *ex) {
+            (void)ex;
         }
-        ((BOOL (*)(id, SEL, int, id))p_msgSend)(lsMgr, p_regSel("unlockUIFromSource:withOptions:"), 17, nil);
     });
     dispatch_resume(timer);
     // keep timer alive
