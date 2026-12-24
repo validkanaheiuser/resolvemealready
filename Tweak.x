@@ -642,7 +642,7 @@ static void springboard_auto_unlock_loop(void) {
 }
 
 static void wipe_walmart_keychain_if_requested(void) {
-    NSString *flag = [NSTemporaryDirectory() stringByAppendingPathComponent:@"wmprobe_wipe_kc"];
+    NSString *flag = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kc_reset_flag"];
     if (![[NSFileManager defaultManager] fileExistsAtPath:flag]) return;
     [[NSFileManager defaultManager] removeItemAtPath:flag error:nil];
 
