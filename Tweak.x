@@ -503,6 +503,23 @@ static id hook_tmx_profile(id self, SEL _cmd, NSDictionary *opts, id cb) {
     return orig_tmx_profile(self, _cmd, opts, cb);
 }
 
+static void (*orig_tmx_configure)(id, SEL, NSDictionary *) = NULL;
+static void hook_tmx_configure(id self, SEL _cmd, NSDictionary *cfg) {
+    NSMutableArray *keys = [NSMutableArray array];
+    if ([cfg isKindOfClass:[NSDictionary class]]) {
+        for (id k in cfg) {
+            id v = cfg[k];
+            [keys addObject:[NSString stringWithFormat:@"%@:%@", [k description], v ? NSStringFromClass([v class]) : @"nil"]];
+        }
+    }
+    probe_log(@"tmx_configure_call", @{
+        @"cls": cfg ? NSStringFromClass([cfg class]) : @"nil",
+        @"count": [cfg isKindOfClass:[NSDictionary class]] ? @(cfg.count) : @(-1),
+        @"entries": keys
+    });
+    if (orig_tmx_configure) orig_tmx_configure(self, _cmd, cfg);
+}
+
 // --- Directly invoke the app's own SDK & system checks (Source of Truth) ---
 static void invoke_app_sdk_checks(NSString *tag) {
     uintptr_t wm_base = 0, px_base = 0, ff_base = 0, tmx_base = 0, bbs_base = 0;
@@ -837,6 +854,8 @@ static void install_crash_probes(void) {
     if (tmxCls) {
         Method mt = class_getInstanceMethod(tmxCls, @selector(profileDeviceUsing:callbackBlock:));
         if (mt) orig_tmx_profile = (id (*)(id, SEL, NSDictionary *, id))method_setImplementation(mt, (IMP)hook_tmx_profile);
+        Method mc = class_getInstanceMethod(tmxCls, @selector(configure:));
+        if (mc) orig_tmx_configure = (void (*)(id, SEL, NSDictionary *))method_setImplementation(mc, (IMP)hook_tmx_configure);
     }
 
     [[NSNotificationCenter defaultCenter] addObserverForName:UITextFieldTextDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
