@@ -27,12 +27,6 @@
 #import <pthread.h>
 #import <math.h>
 #import <mach/mach_time.h>
-
-@interface SBLockScreenManager : NSObject
-+ (instancetype)sharedInstanceIfExists;
-- (BOOL)isUILocked;
-- (BOOL)unlockUIFromSource:(int)source withOptions:(NSDictionary *)options;
-@end
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_log_fd = -1;
 static __thread int g_in_probe = 0;
@@ -644,29 +638,13 @@ static void send_hid_home_key(void) {
     }
 }
 
-static void springboard_auto_unlock_loop(void) {
-    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), (uint64_t)(3 * NSEC_PER_SEC), (uint64_t)(0.5 * NSEC_PER_SEC));
-    dispatch_source_set_event_handler(timer, ^{
-        @try {
-            Class lsCls = NSClassFromString(@"SBLockScreenManager");
-            if (!lsCls || ![lsCls respondsToSelector:@selector(sharedInstanceIfExists)]) return;
-            SBLockScreenManager *lsMgr = [lsCls sharedInstanceIfExists];
-            if (!lsMgr || ![lsMgr respondsToSelector:@selector(isUILocked)]) return;
-            if (![lsMgr isUILocked]) return;
-
-            send_hid_home_key();
-            if ([lsMgr respondsToSelector:@selector(unlockUIFromSource:withOptions:)]) {
-                [lsMgr unlockUIFromSource:17 withOptions:nil];
-            }
-        } @catch (NSException *ex) {
-            (void)ex;
-        }
+static void springboard_auto_unlock_once(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        send_hid_home_key();
+        usleep(400000);
+        send_hid_home_key();
     });
-    dispatch_resume(timer);
-    // keep timer alive
-    static dispatch_source_t s_keep;
-    s_keep = timer;
 }
 
 static void wipe_walmart_keychain_if_requested(void) {
@@ -744,7 +722,7 @@ static void wipe_walmart_keychain_if_requested(void) {
 %ctor {
     const char *prog = getprogname();
     if (prog && strcmp(prog, "SpringBoard") == 0) {
-        springboard_auto_unlock_loop();
+        springboard_auto_unlock_once();
         return;
     }
 
