@@ -27,6 +27,9 @@
 #import <pthread.h>
 #import <math.h>
 #import <mach/mach_time.h>
+#import <signal.h>
+#import <execinfo.h>
+#import <stdlib.h>
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_log_fd = -1;
 static __thread int g_in_probe = 0;
@@ -529,8 +532,11 @@ static void invoke_app_sdk_checks(NSString *tag) {
     NSString *ff_hash = sha256_text_section(ff_base, &ff_sz);
     NSString *px_hash = sha256_text_section(px_base, &px_sz);
 
+    NSString *appVer = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleShortVersionString"] ?: @"";
+    BOOL is25122 = [appVer isEqualToString:@"25.12.2"];
+
     id px5a1dc = [NSNull null];
-    if (px_base) {
+    if (px_base && is25122) {
         int (*fn_px_jb)(void) = (int (*)(void))(px_base + 0x5a1dc);
         px5a1dc = @(fn_px_jb());
     }
@@ -545,7 +551,7 @@ static void invoke_app_sdk_checks(NSString *tag) {
             ff_cofo02 = @(fn02(inst, s02));
         }
     }
-    if (ff_base) {
+    if (ff_base && is25122) {
         int (*fn_dbg)(void) = (int (*)(void))(ff_base + 0x12b78);
         ff_dbg = @(fn_dbg());
         int (*fn_dy)(id, SEL) = (int (*)(id, SEL))(ff_base + 0x12960);
@@ -557,10 +563,10 @@ static void invoke_app_sdk_checks(NSString *tag) {
 
     NSString *ff_bb = @"";
     Class ffCls = objc_getClass("FraudForce");
-    if (ffCls) ff_bb = [ffCls performSelector:@selector(blackbox)] ?: @"";
+    if (ffCls && [ffCls respondsToSelector:@selector(blackbox)]) ff_bb = [ffCls performSelector:@selector(blackbox)] ?: @"";
 
     NSString *tmx_spx = @"";
-    if (tmx_base) {
+    if (tmx_base && is25122) {
         NSString *(*fn_spx)(void) = (NSString *(*)(void))(tmx_base + 0x7d960);
         NSString *r = fn_spx();
         if (r) tmx_spx = r;
@@ -719,6 +725,57 @@ static void wipe_walmart_keychain_if_requested(void) {
     });
 }
 
+static void crash_sig_handler(int sig, siginfo_t *info, void *uap) {
+    (void)uap;
+    void *frames[16];
+    int n = backtrace(frames, 16);
+    NSMutableArray *bt = [NSMutableArray array];
+    for (int i = 0; i < n; i++) {
+        Dl_info di;
+        if (dladdr(frames[i], &di) && di.dli_fname && di.dli_fbase) {
+            const char *bn = strrchr(di.dli_fname, '/');
+            bn = bn ? bn + 1 : di.dli_fname;
+            uintptr_t off = (uintptr_t)frames[i] - (uintptr_t)di.dli_fbase;
+            [bt addObject:[NSString stringWithFormat:@"%s+0x%llx(%s)", bn, (unsigned long long)off, di.dli_sname ?: "?"]];
+        } else {
+            [bt addObject:[NSString stringWithFormat:@"%p", frames[i]]];
+        }
+    }
+    probe_log(@"crash_signal", @{
+        @"sig": @(sig),
+        @"code": @(info ? info->si_code : 0),
+        @"addr": info ? [NSString stringWithFormat:@"%p", info->si_addr] : @"0x0",
+        @"bt": bt
+    });
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void on_uncaught_ex(NSException *ex) {
+    probe_log(@"crash_exception", @{
+        @"name": ex.name ?: @"",
+        @"reason": ex.reason ?: @"",
+        @"bt": ex.callStackSymbols ?: @[]
+    });
+}
+
+static void on_atexit_log(void) {
+    probe_log(@"atexit", @{@"pid": @(getpid())});
+}
+
+static void install_crash_probes(void) {
+    NSSetUncaughtExceptionHandler(&on_uncaught_ex);
+    atexit(&on_atexit_log);
+    int sigs[] = {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGSYS};
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = crash_sig_handler;
+    sa.sa_flags = SA_SIGINFO;
+    for (size_t i = 0; i < sizeof(sigs)/sizeof(sigs[0]); i++) {
+        sigaction(sigs[i], &sa, NULL);
+    }
+}
+
 %ctor {
     const char *prog = getprogname();
     if (prog && strcmp(prog, "SpringBoard") == 0) {
@@ -727,6 +784,7 @@ static void wipe_walmart_keychain_if_requested(void) {
     }
 
     wipe_walmart_keychain_if_requested();
+    install_crash_probes();
     probe_log(@"init", @{@"pid": @(getpid()), @"tmp": NSTemporaryDirectory() ?: @""});
 
     MSHookFunction((void *)stat, (void *)hook_stat, (void **)&orig_stat);
