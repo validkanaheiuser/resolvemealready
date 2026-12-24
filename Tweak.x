@@ -641,6 +641,78 @@ static void springboard_auto_unlock_loop(void) {
     s_keep = timer;
 }
 
+static void wipe_walmart_keychain_if_requested(void) {
+    NSString *flag = [NSTemporaryDirectory() stringByAppendingPathComponent:@"wmprobe_wipe_kc"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:flag]) return;
+    [[NSFileManager defaultManager] removeItemAtPath:flag error:nil];
+
+    NSMutableArray *groups = [NSMutableArray array];
+    typedef void *(*fn_SecTaskCreate)(CFAllocatorRef);
+    typedef CFTypeRef (*fn_SecTaskCopyEnt)(void *, CFStringRef, CFErrorRef *);
+    fn_SecTaskCreate pCreate = (fn_SecTaskCreate)dlsym(RTLD_DEFAULT, "SecTaskCreateFromSelf");
+    fn_SecTaskCopyEnt pCopy = (fn_SecTaskCopyEnt)dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
+    if (pCreate && pCopy) {
+        void *task = pCreate(kCFAllocatorDefault);
+        if (task) {
+            CFTypeRef v = pCopy(task, CFSTR("keychain-access-groups"), NULL);
+            if (v && CFGetTypeID(v) == CFArrayGetTypeID()) {
+                CFArrayRef arr = (CFArrayRef)v;
+                for (CFIndex i = 0; i < CFArrayGetCount(arr); i++) {
+                    CFStringRef s = (CFStringRef)CFArrayGetValueAtIndex(arr, i);
+                    if (s && CFGetTypeID(s) == CFStringGetTypeID()) {
+                        [groups addObject:(__bridge NSString *)s];
+                    }
+                }
+            }
+            if (v) CFRelease(v);
+            CFRelease(task);
+        }
+    }
+
+    NSArray *classes = @[
+        (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecClassInternetPassword,
+        (__bridge id)kSecClassKey,
+        (__bridge id)kSecClassCertificate,
+        (__bridge id)kSecClassIdentity
+    ];
+    NSInteger deleted = 0, left = 0;
+    NSMutableArray *targets = [NSMutableArray arrayWithObject:@""];
+    [targets addObjectsFromArray:groups];
+
+    for (NSString *g in targets) {
+        for (id cls in classes) {
+            NSMutableDictionary *q = [@{ (__bridge id)kSecClass: cls } mutableCopy];
+            if (g.length) q[(__bridge id)kSecAttrAccessGroup] = g;
+            OSStatus st = SecItemDelete((__bridge CFDictionaryRef)q);
+            if (st == errSecSuccess) deleted++;
+
+            NSMutableDictionary *chk = [@{
+                (__bridge id)kSecClass: cls,
+                (__bridge id)kSecReturnAttributes: @YES,
+                (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitAll
+            } mutableCopy];
+            if (g.length) chk[(__bridge id)kSecAttrAccessGroup] = g;
+            CFTypeRef after = NULL;
+            if (SecItemCopyMatching((__bridge CFDictionaryRef)chk, &after) == errSecSuccess && after) {
+                if (CFGetTypeID(after) == CFArrayGetTypeID()) left += CFArrayGetCount((CFArrayRef)after);
+                else left += 1;
+                CFRelease(after);
+            }
+        }
+    }
+
+    NSHTTPCookieStorage *cs = [NSHTTPCookieStorage sharedHTTPCookieStorage];
+    for (NSHTTPCookie *c in [cs.cookies copy]) [cs deleteCookie:c];
+    [[NSURLCache sharedURLCache] removeAllCachedResponses];
+
+    probe_log(@"keychain_wiped", @{
+        @"groups": groups,
+        @"deleted_queries": @(deleted),
+        @"left": @(left)
+    });
+}
+
 %ctor {
     const char *prog = getprogname();
     if (prog && strcmp(prog, "SpringBoard") == 0) {
@@ -648,6 +720,7 @@ static void springboard_auto_unlock_loop(void) {
         return;
     }
 
+    wipe_walmart_keychain_if_requested();
     probe_log(@"init", @{@"pid": @(getpid()), @"tmp": NSTemporaryDirectory() ?: @""});
 
     MSHookFunction((void *)stat, (void *)hook_stat, (void **)&orig_stat);
