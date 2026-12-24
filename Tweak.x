@@ -518,7 +518,7 @@ static void hook_tmx_configure(id self, SEL _cmd, NSDictionary *cfg) {
     if ([cfg isKindOfClass:[NSDictionary class]]) {
         for (id k in cfg) {
             id v = cfg[k];
-            [keys addObject:[NSString stringWithFormat:@"%@:%@", [k description], v ? NSStringFromClass([v class]) : @"nil"]];
+            [keys addObject:[NSString stringWithFormat:@"%@:%@=%@", [k description], v ? NSStringFromClass([v class]) : @"nil", v ? [v description] : @"nil"]];
         }
     }
     probe_log(@"tmx_configure_call", @{
@@ -526,10 +526,7 @@ static void hook_tmx_configure(id self, SEL _cmd, NSDictionary *cfg) {
         @"count": [cfg isKindOfClass:[NSDictionary class]] ? @(cfg.count) : @(-1),
         @"entries": keys
     });
-    NSDictionary *safeCfg = [cfg isKindOfClass:[NSDictionary class]]
-        ? [NSDictionary dictionaryWithDictionary:cfg]
-        : cfg;
-    if (orig_tmx_configure) orig_tmx_configure(self, _cmd, safeCfg);
+    if (orig_tmx_configure) orig_tmx_configure(self, _cmd, cfg);
 }
 
 // --- Directly invoke the app's own SDK & system checks (Source of Truth) ---
