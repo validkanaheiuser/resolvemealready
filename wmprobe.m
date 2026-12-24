@@ -26,8 +26,7 @@
 #import <pthread.h>
 #import <math.h>
 
-typedef void (*MSHookFunction_t)(void *sym, void *rep, void **orig);
-static MSHookFunction_t g_MSHook = NULL;
+extern void MSHookFunction(void *symbol, void *replace, void **result);
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_log_fd = -1;
 static __thread int g_in_probe = 0;
@@ -653,33 +652,27 @@ static void wmprobe_init(void) {
 
     probe_log(@"init", @{@"pid": @(getpid()), @"tmp": NSTemporaryDirectory() ?: @""});
 
-    void *ms = dlsym(RTLD_DEFAULT, "MSHookFunction");
-    if (!ms) {
-        void *h = dlopen("/usr/lib/libellekit.dylib", RTLD_NOW | RTLD_NOLOAD);
-        if (h) ms = dlsym(h, "MSHookFunction");
-    }
-    g_MSHook = (MSHookFunction_t)ms;
+    MSHookFunction((void *)stat, (void *)hook_stat, (void **)&orig_stat);
+    MSHookFunction((void *)lstat, (void *)hook_lstat, (void **)&orig_lstat);
+    MSHookFunction((void *)access, (void *)hook_access, (void **)&orig_access);
+    MSHookFunction((void *)fopen, (void *)hook_fopen, (void **)&orig_fopen);
+    MSHookFunction((void *)bind, (void *)hook_bind, (void **)&orig_bind);
+    MSHookFunction((void *)sysctl, (void *)hook_sysctl, (void **)&orig_sysctl);
+    MSHookFunction((void *)sysctlbyname, (void *)hook_sysctlbyname, (void **)&orig_sysctlbyname);
+    MSHookFunction((void *)uname, (void *)hook_uname, (void **)&orig_uname);
+    MSHookFunction((void *)getifaddrs, (void *)hook_getifaddrs, (void **)&orig_getifaddrs);
 
-    if (g_MSHook) {
-        g_MSHook((void *)stat, (void *)hook_stat, (void **)&orig_stat);
-        g_MSHook((void *)lstat, (void *)hook_lstat, (void **)&orig_lstat);
-        g_MSHook((void *)access, (void *)hook_access, (void **)&orig_access);
-        g_MSHook((void *)fopen, (void *)hook_fopen, (void **)&orig_fopen);
-        g_MSHook((void *)bind, (void *)hook_bind, (void **)&orig_bind);
-        g_MSHook((void *)sysctl, (void *)hook_sysctl, (void **)&orig_sysctl);
-        g_MSHook((void *)sysctlbyname, (void *)hook_sysctlbyname, (void **)&orig_sysctlbyname);
-        g_MSHook((void *)uname, (void *)hook_uname, (void **)&orig_uname);
-        g_MSHook((void *)getifaddrs, (void *)hook_getifaddrs, (void **)&orig_getifaddrs);
-
-        void *cfp = dlsym(RTLD_DEFAULT, "CFNetworkCopySystemProxySettings");
-        if (cfp) g_MSHook(cfp, (void *)hook_CFNetworkCopySystemProxySettings, (void **)&orig_CFNetworkCopySystemProxySettings);
-        void *cfpu = dlsym(RTLD_DEFAULT, "CFNetworkCopyProxiesForURL");
-        if (cfpu) g_MSHook(cfpu, (void *)hook_CFNetworkCopyProxiesForURL, (void **)&orig_CFNetworkCopyProxiesForURL);
-        void *scdp = dlsym(RTLD_DEFAULT, "SCDynamicStoreCopyProxies");
-        if (scdp) g_MSHook(scdp, (void *)hook_SCDynamicStoreCopyProxies, (void **)&orig_SCDynamicStoreCopyProxies);
-        void *nwit = dlsym(RTLD_DEFAULT, "nw_path_uses_interface_type");
-        if (nwit) g_MSHook(nwit, (void *)hook_nw_path_uses_interface_type, (void **)&orig_nw_path_uses_interface_type);
-    }
+    void *cf = dlopen("/System/Library/Frameworks/CFNetwork.framework/CFNetwork", RTLD_NOW);
+    void *cfp = cf ? dlsym(cf, "CFNetworkCopySystemProxySettings") : dlsym(RTLD_DEFAULT, "CFNetworkCopySystemProxySettings");
+    if (cfp) MSHookFunction(cfp, (void *)hook_CFNetworkCopySystemProxySettings, (void **)&orig_CFNetworkCopySystemProxySettings);
+    void *cfpu = cf ? dlsym(cf, "CFNetworkCopyProxiesForURL") : dlsym(RTLD_DEFAULT, "CFNetworkCopyProxiesForURL");
+    if (cfpu) MSHookFunction(cfpu, (void *)hook_CFNetworkCopyProxiesForURL, (void **)&orig_CFNetworkCopyProxiesForURL);
+    void *sc = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_NOW);
+    void *scdp = sc ? dlsym(sc, "SCDynamicStoreCopyProxies") : dlsym(RTLD_DEFAULT, "SCDynamicStoreCopyProxies");
+    if (scdp) MSHookFunction(scdp, (void *)hook_SCDynamicStoreCopyProxies, (void **)&orig_SCDynamicStoreCopyProxies);
+    void *nw = dlopen("/System/Library/Frameworks/Network.framework/Network", RTLD_NOW);
+    void *nwit = nw ? dlsym(nw, "nw_path_uses_interface_type") : dlsym(RTLD_DEFAULT, "nw_path_uses_interface_type");
+    if (nwit) MSHookFunction(nwit, (void *)hook_nw_path_uses_interface_type, (void **)&orig_nw_path_uses_interface_type);
 
     Class fmCls = objc_getClass("NSFileManager");
     if (fmCls) {
