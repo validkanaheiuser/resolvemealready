@@ -1,0 +1,4 @@
+- Report and make sure after remove hook the app will work normally and all the phone information only be send through request (which we need to intercept and edit it all there)
+- Edit the hook to use and mock gps at phone-wide
+- Make a new script, the purpose are: "Wipe CC and Addresses". And when backup the snapshot, we must have the lastest Address has been added to the account and everytime restore we need to spoof the timezone, GPS to that saved address
+Do it all without guessing or assume, be careful and make no mistake

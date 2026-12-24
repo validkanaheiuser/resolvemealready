@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <substrate.h>
 #import <UIKit/UIKit.h>
 #import <CoreMotion/CoreMotion.h>
 #import <CoreLocation/CoreLocation.h>
@@ -25,8 +26,6 @@
 #import <errno.h>
 #import <pthread.h>
 #import <math.h>
-
-extern void MSHookFunction(void *symbol, void *replace, void **result);
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_log_fd = -1;
 static __thread int g_in_probe = 0;
@@ -642,8 +641,7 @@ static void springboard_auto_unlock_loop(void) {
     s_keep = timer;
 }
 
-__attribute__((constructor))
-static void wmprobe_init(void) {
+%ctor {
     const char *prog = getprogname();
     if (prog && strcmp(prog, "SpringBoard") == 0) {
         springboard_auto_unlock_loop();
