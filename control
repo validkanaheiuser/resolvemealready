@@ -1,6 +1,6 @@
 Package: com.wallmark.wmprobe
 Name: wmprobe
-Version: 1.0.21
+Version: 1.0.22
 Architecture: iphoneos-arm64e
 Description: Passive SDK, root-detection, proxy, hash, network-type, and touch/input telemetry observer for Walmart iOS (no HTTP logger)
 Maintainer: kanahei

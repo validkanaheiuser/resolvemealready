@@ -517,7 +517,10 @@ static void hook_tmx_configure(id self, SEL _cmd, NSDictionary *cfg) {
         @"count": [cfg isKindOfClass:[NSDictionary class]] ? @(cfg.count) : @(-1),
         @"entries": keys
     });
-    if (orig_tmx_configure) orig_tmx_configure(self, _cmd, cfg);
+    NSDictionary *safeCfg = [cfg isKindOfClass:[NSDictionary class]]
+        ? [NSDictionary dictionaryWithDictionary:cfg]
+        : cfg;
+    if (orig_tmx_configure) orig_tmx_configure(self, _cmd, safeCfg);
 }
 
 // --- Directly invoke the app's own SDK & system checks (Source of Truth) ---
