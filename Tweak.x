@@ -670,11 +670,7 @@ static void springboard_auto_unlock_once(void) {
     });
 }
 
-static void wipe_walmart_keychain_if_requested(void) {
-    NSString *flag = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kc_reset_flag"];
-    if (![[NSFileManager defaultManager] fileExistsAtPath:flag]) return;
-    [[NSFileManager defaultManager] removeItemAtPath:flag error:nil];
-
+static NSArray<NSString *> *walmart_keychain_groups(void) {
     NSMutableArray *groups = [NSMutableArray array];
     typedef void *(*fn_SecTaskCreate)(CFAllocatorRef);
     typedef CFTypeRef (*fn_SecTaskCopyEnt)(void *, CFStringRef, CFErrorRef *);
@@ -697,7 +693,97 @@ static void wipe_walmart_keychain_if_requested(void) {
             CFRelease(task);
         }
     }
+    return groups;
+}
 
+static NSString *kc_class_tag(id cls) {
+    if ([cls isEqual:(__bridge id)kSecClassGenericPassword]) return @"genp";
+    if ([cls isEqual:(__bridge id)kSecClassInternetPassword]) return @"inet";
+    if ([cls isEqual:(__bridge id)kSecClassKey]) return @"keys";
+    if ([cls isEqual:(__bridge id)kSecClassCertificate]) return @"cert";
+    return @"";
+}
+
+static id kc_class_from_tag(NSString *tag) {
+    if ([tag isEqualToString:@"genp"]) return (__bridge id)kSecClassGenericPassword;
+    if ([tag isEqualToString:@"inet"]) return (__bridge id)kSecClassInternetPassword;
+    if ([tag isEqualToString:@"keys"]) return (__bridge id)kSecClassKey;
+    if ([tag isEqualToString:@"cert"]) return (__bridge id)kSecClassCertificate;
+    return nil;
+}
+
+static NSArray *dump_cookie_store(NSHTTPCookieStorage *st) {
+    NSMutableArray *out = [NSMutableArray array];
+    if (!st) return out;
+    for (NSHTTPCookie *c in [st.cookies copy] ?: @[]) {
+        if (![c isKindOfClass:[NSHTTPCookie class]]) continue;
+        NSMutableDictionary *row = [NSMutableDictionary dictionary];
+        row[@"name"] = c.name ?: @"";
+        row[@"domain"] = c.domain ?: @"";
+        row[@"path"] = c.path ?: @"/";
+        row[@"value"] = c.value ?: @"";
+        NSDictionary *props = c.properties;
+        if ([props isKindOfClass:[NSDictionary class]] && props.count) {
+            NSMutableDictionary *safe = [NSMutableDictionary dictionary];
+            for (id k in props) {
+                if (![k isKindOfClass:[NSString class]]) continue;
+                id v = props[k];
+                if ([v isKindOfClass:[NSDate class]]) {
+                    safe[k] = @([(NSDate *)v timeIntervalSince1970]);
+                } else if ([v isKindOfClass:[NSString class]] || [v isKindOfClass:[NSNumber class]]) {
+                    safe[k] = v;
+                }
+            }
+            if (safe.count) row[@"properties"] = safe;
+        }
+        [out addObject:row];
+    }
+    return out;
+}
+
+static NSInteger restore_cookie_store(NSHTTPCookieStorage *st, NSArray *rows) {
+    if (!st) return 0;
+    for (NSHTTPCookie *old in [st.cookies copy] ?: @[]) {
+        [st deleteCookie:old];
+    }
+    if (![rows isKindOfClass:[NSArray class]]) return 0;
+    NSInteger count = 0;
+    for (id raw in rows) {
+        if (![raw isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *row = raw;
+        NSHTTPCookie *c = nil;
+        NSDictionary *props = row[@"properties"];
+        if ([props isKindOfClass:[NSDictionary class]] && props.count) {
+            NSMutableDictionary *pm = [NSMutableDictionary dictionary];
+            for (id k in props) {
+                if (![k isKindOfClass:[NSString class]]) continue;
+                id v = props[k];
+                if ([k isEqual:NSHTTPCookieExpires] && [v isKindOfClass:[NSNumber class]]) {
+                    pm[k] = [NSDate dateWithTimeIntervalSince1970:[v doubleValue]];
+                } else {
+                    pm[k] = v;
+                }
+            }
+            c = [NSHTTPCookie cookieWithProperties:pm];
+        }
+        if (!c) {
+            NSMutableDictionary *m = [NSMutableDictionary dictionary];
+            m[NSHTTPCookieName] = row[@"name"] ?: @"";
+            m[NSHTTPCookieDomain] = row[@"domain"] ?: @"";
+            m[NSHTTPCookiePath] = row[@"path"] ?: @"/";
+            m[NSHTTPCookieValue] = row[@"value"] ?: @"";
+            c = [NSHTTPCookie cookieWithProperties:m];
+        }
+        if (c) {
+            [st setCookie:c];
+            count++;
+        }
+    }
+    return count;
+}
+
+static NSDictionary *perform_keychain_wipe_internal(void) {
+    NSArray<NSString *> *groups = walmart_keychain_groups();
     NSArray *classes = @[
         (__bridge id)kSecClassGenericPassword,
         (__bridge id)kSecClassInternetPassword,
@@ -705,41 +791,312 @@ static void wipe_walmart_keychain_if_requested(void) {
         (__bridge id)kSecClassCertificate,
         (__bridge id)kSecClassIdentity
     ];
+    NSArray *syncs = @[ [NSNull null], @YES, @NO ];
     NSInteger deleted = 0, left = 0;
     NSMutableArray *targets = [NSMutableArray arrayWithObject:@""];
     [targets addObjectsFromArray:groups];
 
     for (NSString *g in targets) {
         for (id cls in classes) {
-            NSMutableDictionary *q = [@{ (__bridge id)kSecClass: cls } mutableCopy];
-            if (g.length) q[(__bridge id)kSecAttrAccessGroup] = g;
-            OSStatus st = SecItemDelete((__bridge CFDictionaryRef)q);
-            if (st == errSecSuccess) deleted++;
+            for (id syn in syncs) {
+                NSMutableDictionary *q = [@{ (__bridge id)kSecClass: cls } mutableCopy];
+                if (g.length) q[(__bridge id)kSecAttrAccessGroup] = g;
+                if (syn != [NSNull null]) q[(__bridge id)kSecAttrSynchronizable] = syn;
+                if (SecItemDelete((__bridge CFDictionaryRef)q) == errSecSuccess) deleted++;
+            }
+        }
+    }
+    for (NSString *g in targets) {
+        for (id cls in classes) {
+            for (id syn in syncs) {
+                NSMutableDictionary *chk = [@{
+                    (__bridge id)kSecClass: cls,
+                    (__bridge id)kSecReturnAttributes: @YES,
+                    (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitAll
+                } mutableCopy];
+                if (g.length) chk[(__bridge id)kSecAttrAccessGroup] = g;
+                if (syn != [NSNull null]) chk[(__bridge id)kSecAttrSynchronizable] = syn;
+                CFTypeRef after = NULL;
+                if (SecItemCopyMatching((__bridge CFDictionaryRef)chk, &after) == errSecSuccess && after) {
+                    if (CFGetTypeID(after) == CFArrayGetTypeID()) left += CFArrayGetCount((CFArrayRef)after);
+                    else left += 1;
+                    CFRelease(after);
+                }
+            }
+        }
+    }
+    return @{ @"groups": groups, @"deleted_queries": @(deleted), @"left": @(left) };
+}
 
-            NSMutableDictionary *chk = [@{
-                (__bridge id)kSecClass: cls,
-                (__bridge id)kSecReturnAttributes: @YES,
-                (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitAll
-            } mutableCopy];
-            if (g.length) chk[(__bridge id)kSecAttrAccessGroup] = g;
-            CFTypeRef after = NULL;
-            if (SecItemCopyMatching((__bridge CFDictionaryRef)chk, &after) == errSecSuccess && after) {
-                if (CFGetTypeID(after) == CFArrayGetTypeID()) left += CFArrayGetCount((CFArrayRef)after);
-                else left += 1;
-                CFRelease(after);
+static void snapshot_walmart_state_if_requested(void) {
+    NSString *flag = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kc_snapshot_flag"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:flag]) return;
+    [[NSFileManager defaultManager] removeItemAtPath:flag error:nil];
+
+    NSArray<NSString *> *groups = walmart_keychain_groups();
+    NSArray *classes = @[
+        (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecClassInternetPassword,
+        (__bridge id)kSecClassKey,
+        (__bridge id)kSecClassCertificate
+    ];
+    NSArray *syncs = @[ [NSNull null], @YES, @NO ];
+    NSMutableArray *targets = [NSMutableArray arrayWithObject:@""];
+    [targets addObjectsFromArray:groups];
+
+    NSMutableArray *itemsOut = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+
+    for (id cls in classes) {
+        NSString *cname = kc_class_tag(cls);
+        for (id syn in syncs) {
+            for (NSString *g in targets) {
+                NSMutableDictionary *q = [@{
+                    (__bridge id)kSecClass: cls,
+                    (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitAll,
+                    (__bridge id)kSecReturnAttributes: @YES,
+                    (__bridge id)kSecReturnData: @YES
+                } mutableCopy];
+                if (syn != [NSNull null]) q[(__bridge id)kSecAttrSynchronizable] = syn;
+                if (g.length) q[(__bridge id)kSecAttrAccessGroup] = g;
+
+                CFTypeRef res = NULL;
+                OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &res);
+                if (st != errSecSuccess || !res) continue;
+                NSArray *arr = (CFGetTypeID(res) == CFArrayGetTypeID())
+                             ? (__bridge NSArray *)res
+                             : @[ (__bridge id)res ];
+
+                for (id rawItem in arr) {
+                    if (![rawItem isKindOfClass:[NSDictionary class]]) continue;
+                    NSDictionary *item = rawItem;
+                    NSString *ag = [item[(__bridge id)kSecAttrAccessGroup] isKindOfClass:[NSString class]] ? item[(__bridge id)kSecAttrAccessGroup] : @"";
+                    NSString *svc = [item[(__bridge id)kSecAttrService] isKindOfClass:[NSString class]] ? item[(__bridge id)kSecAttrService] : @"";
+                    NSString *acct = [item[(__bridge id)kSecAttrAccount] isKindOfClass:[NSString class]] ? item[(__bridge id)kSecAttrAccount] : @"";
+                    NSString *srv = [item[(__bridge id)kSecAttrServer] isKindOfClass:[NSString class]] ? item[(__bridge id)kSecAttrServer] : @"";
+                    NSString *lbl = [item[(__bridge id)kSecAttrLabel] isKindOfClass:[NSString class]] ? item[(__bridge id)kSecAttrLabel] : @"";
+
+                    NSString *tagB64 = @"";
+                    id appTag = item[(__bridge id)kSecAttrApplicationTag];
+                    if ([appTag isKindOfClass:[NSData class]]) tagB64 = [(NSData *)appTag base64EncodedStringWithOptions:0];
+                    else if ([appTag isKindOfClass:[NSString class]]) tagB64 = [[(NSString *)appTag dataUsingEncoding:NSUTF8StringEncoding] base64EncodedStringWithOptions:0] ?: @"";
+
+                    NSString *appLblB64 = @"";
+                    id appLbl = item[(__bridge id)kSecAttrApplicationLabel];
+                    if ([appLbl isKindOfClass:[NSData class]]) appLblB64 = [(NSData *)appLbl base64EncodedStringWithOptions:0];
+
+                    NSData *val = [item[(__bridge id)kSecValueData] isKindOfClass:[NSData class]] ? item[(__bridge id)kSecValueData] : nil;
+                    NSString *valB64 = val ? [val base64EncodedStringWithOptions:0] : @"";
+
+                    NSString *dedup = [NSString stringWithFormat:@"%@|%@|%@|%@|%@|%@|%@|%@|%@",
+                                       cname, ag, svc, acct, srv, lbl, tagB64, appLblB64, valB64];
+                    if ([seen containsObject:dedup]) continue;
+                    [seen addObject:dedup];
+
+                    NSMutableDictionary *row = [NSMutableDictionary dictionary];
+                    row[@"class"] = cname;
+                    if (ag.length) row[@"group"] = ag;
+                    if (svc.length) row[@"service"] = svc;
+                    if (acct.length) row[@"account"] = acct;
+                    if (srv.length) row[@"server"] = srv;
+                    if (lbl.length) row[@"label"] = lbl;
+                    if (tagB64.length) row[@"app_tag_b64"] = tagB64;
+                    if (appLblB64.length) row[@"app_label_b64"] = appLblB64;
+
+                    id gen = item[(__bridge id)kSecAttrGeneric];
+                    if ([gen isKindOfClass:[NSData class]]) row[@"generic_b64"] = [(NSData *)gen base64EncodedStringWithOptions:0];
+                    if ([item[(__bridge id)kSecAttrProtocol] isKindOfClass:[NSString class]] || [item[(__bridge id)kSecAttrProtocol] isKindOfClass:[NSNumber class]])
+                        row[@"protocol"] = item[(__bridge id)kSecAttrProtocol];
+                    if ([item[(__bridge id)kSecAttrPort] isKindOfClass:[NSNumber class]])
+                        row[@"port"] = item[(__bridge id)kSecAttrPort];
+                    if ([item[(__bridge id)kSecAttrPath] isKindOfClass:[NSString class]])
+                        row[@"path"] = item[(__bridge id)kSecAttrPath];
+                    if ([item[(__bridge id)kSecAttrDescription] isKindOfClass:[NSString class]])
+                        row[@"desc"] = item[(__bridge id)kSecAttrDescription];
+                    if ([item[(__bridge id)kSecAttrAccessible] isKindOfClass:[NSString class]])
+                        row[@"accessible"] = item[(__bridge id)kSecAttrAccessible];
+                    if ([item[(__bridge id)kSecAttrSynchronizable] isKindOfClass:[NSNumber class]])
+                        row[@"sync"] = item[(__bridge id)kSecAttrSynchronizable];
+                    if (item[(__bridge id)kSecAttrKeyType])
+                        row[@"key_type"] = [NSString stringWithFormat:@"%@", item[(__bridge id)kSecAttrKeyType]];
+                    if (item[(__bridge id)kSecAttrKeyClass])
+                        row[@"key_class"] = [NSString stringWithFormat:@"%@", item[(__bridge id)kSecAttrKeyClass]];
+                    if ([item[(__bridge id)kSecAttrKeySizeInBits] isKindOfClass:[NSNumber class]])
+                        row[@"key_size"] = item[(__bridge id)kSecAttrKeySizeInBits];
+                    if ([item[(__bridge id)kSecAttrIsPermanent] isKindOfClass:[NSNumber class]])
+                        row[@"perm"] = item[(__bridge id)kSecAttrIsPermanent];
+                    if (valB64.length) {
+                        row[@"value_b64"] = valB64;
+                        row[@"value_len"] = @(val.length);
+                    }
+                    [itemsOut addObject:row];
+                }
+                CFRelease(res);
             }
         }
     }
 
+    NSArray *stdCookies = dump_cookie_store([NSHTTPCookieStorage sharedHTTPCookieStorage]);
+    NSHTTPCookieStorage *grpStore = [[NSHTTPCookieStorage class] respondsToSelector:@selector(sharedCookieStorageForGroupContainerIdentifier:)]
+        ? [NSHTTPCookieStorage sharedCookieStorageForGroupContainerIdentifier:@"group.walmart.extension"]
+        : nil;
+    NSArray *grpCookies = dump_cookie_store(grpStore);
+
+    NSDictionary *snap = @{
+        @"version": @1,
+        @"ts": @((long long)([[NSDate date] timeIntervalSince1970] * 1000.0)),
+        @"groups": groups,
+        @"keychain": itemsOut,
+        @"cookies": stdCookies,
+        @"group_cookies": grpCookies
+    };
+    NSData *json = [NSJSONSerialization dataWithJSONObject:snap options:NSJSONWritingPrettyPrinted error:nil];
+    NSString *outPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kc_snapshot.json"];
+    BOOL ok = json ? [json writeToFile:outPath atomically:YES] : NO;
+    probe_log(@"keychain_snapshotted", @{
+        @"ok": @(ok),
+        @"path": outPath ?: @"",
+        @"items": @(itemsOut.count),
+        @"cookies": @(stdCookies.count),
+        @"group_cookies": @(grpCookies.count)
+    });
+}
+
+static void restore_walmart_state_if_requested(void) {
+    NSString *inPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kc_restore.json"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:inPath]) return;
+    NSData *raw = [NSData dataWithContentsOfFile:inPath];
+    [[NSFileManager defaultManager] removeItemAtPath:inPath error:nil];
+    if (!raw.length) return;
+
+    NSDictionary *snap = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
+    if (![snap isKindOfClass:[NSDictionary class]]) return;
+
+    perform_keychain_wipe_internal();
+
+    NSArray *rows = [snap[@"keychain"] isKindOfClass:[NSArray class]] ? snap[@"keychain"] : @[];
+    NSInteger added = 0, replaced = 0, failed = 0;
+    NSMutableArray *errs = [NSMutableArray array];
+
+    for (id rawRow in rows) {
+        if (![rawRow isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *row = rawRow;
+        id cls = kc_class_from_tag(row[@"class"] ?: @"");
+        if (!cls) { failed++; continue; }
+
+        NSMutableDictionary *add = [@{ (__bridge id)kSecClass: cls } mutableCopy];
+        NSMutableDictionary *ident = [@{ (__bridge id)kSecClass: cls } mutableCopy];
+
+        if ([row[@"group"] isKindOfClass:[NSString class]] && [row[@"group"] length]) {
+            add[(__bridge id)kSecAttrAccessGroup] = row[@"group"];
+            ident[(__bridge id)kSecAttrAccessGroup] = row[@"group"];
+        }
+        if ([row[@"service"] isKindOfClass:[NSString class]]) {
+            add[(__bridge id)kSecAttrService] = row[@"service"];
+            ident[(__bridge id)kSecAttrService] = row[@"service"];
+        }
+        if ([row[@"account"] isKindOfClass:[NSString class]]) {
+            add[(__bridge id)kSecAttrAccount] = row[@"account"];
+            ident[(__bridge id)kSecAttrAccount] = row[@"account"];
+        }
+        if ([row[@"server"] isKindOfClass:[NSString class]]) {
+            add[(__bridge id)kSecAttrServer] = row[@"server"];
+            ident[(__bridge id)kSecAttrServer] = row[@"server"];
+        }
+        if ([row[@"protocol"] isKindOfClass:[NSString class]] || [row[@"protocol"] isKindOfClass:[NSNumber class]])
+            add[(__bridge id)kSecAttrProtocol] = row[@"protocol"];
+        if ([row[@"port"] isKindOfClass:[NSNumber class]])
+            add[(__bridge id)kSecAttrPort] = row[@"port"];
+        if ([row[@"path"] isKindOfClass:[NSString class]])
+            add[(__bridge id)kSecAttrPath] = row[@"path"];
+        if ([row[@"label"] isKindOfClass:[NSString class]])
+            add[(__bridge id)kSecAttrLabel] = row[@"label"];
+        if ([row[@"desc"] isKindOfClass:[NSString class]])
+            add[(__bridge id)kSecAttrDescription] = row[@"desc"];
+        if ([row[@"accessible"] isKindOfClass:[NSString class]] && [row[@"accessible"] length])
+            add[(__bridge id)kSecAttrAccessible] = row[@"accessible"];
+        if ([row[@"sync"] isKindOfClass:[NSNumber class]]) {
+            add[(__bridge id)kSecAttrSynchronizable] = row[@"sync"];
+            ident[(__bridge id)kSecAttrSynchronizable] = row[@"sync"];
+        }
+        if ([row[@"generic_b64"] isKindOfClass:[NSString class]]) {
+            NSData *gd = [[NSData alloc] initWithBase64EncodedString:row[@"generic_b64"] options:0];
+            if (gd) add[(__bridge id)kSecAttrGeneric] = gd;
+        }
+        if ([row[@"app_tag_b64"] isKindOfClass:[NSString class]]) {
+            NSData *td = [[NSData alloc] initWithBase64EncodedString:row[@"app_tag_b64"] options:0];
+            if (td) {
+                add[(__bridge id)kSecAttrApplicationTag] = td;
+                ident[(__bridge id)kSecAttrApplicationTag] = td;
+            }
+        }
+        if ([row[@"app_label_b64"] isKindOfClass:[NSString class]]) {
+            NSData *ld = [[NSData alloc] initWithBase64EncodedString:row[@"app_label_b64"] options:0];
+            if (ld) {
+                add[(__bridge id)kSecAttrApplicationLabel] = ld;
+                ident[(__bridge id)kSecAttrApplicationLabel] = ld;
+            }
+        }
+        if ([row[@"key_type"] isKindOfClass:[NSString class]] && [row[@"key_type"] length])
+            add[(__bridge id)kSecAttrKeyType] = row[@"key_type"];
+        if ([row[@"key_class"] isKindOfClass:[NSString class]] && [row[@"key_class"] length])
+            add[(__bridge id)kSecAttrKeyClass] = row[@"key_class"];
+        if ([row[@"key_size"] isKindOfClass:[NSNumber class]])
+            add[(__bridge id)kSecAttrKeySizeInBits] = row[@"key_size"];
+        if ([row[@"perm"] isKindOfClass:[NSNumber class]])
+            add[(__bridge id)kSecAttrIsPermanent] = row[@"perm"];
+        if ([row[@"value_b64"] isKindOfClass:[NSString class]]) {
+            NSData *vd = [[NSData alloc] initWithBase64EncodedString:row[@"value_b64"] options:0];
+            if (vd) add[(__bridge id)kSecValueData] = vd;
+        }
+
+        OSStatus st = SecItemAdd((__bridge CFDictionaryRef)add, NULL);
+        if (st == errSecDuplicateItem) {
+            SecItemDelete((__bridge CFDictionaryRef)ident);
+            st = SecItemAdd((__bridge CFDictionaryRef)add, NULL);
+            if (st == errSecSuccess) { replaced++; continue; }
+        }
+        if (st == errSecSuccess) added++;
+        else {
+            failed++;
+            if (errs.count < 20) [errs addObject:[NSString stringWithFormat:@"%@/%@=%d", row[@"class"] ?: @"?", row[@"service"] ?: (row[@"account"] ?: @"key"), (int)st]];
+        }
+    }
+
+    NSInteger stdRestored = restore_cookie_store([NSHTTPCookieStorage sharedHTTPCookieStorage], snap[@"cookies"]);
+    NSHTTPCookieStorage *grpStore = [[NSHTTPCookieStorage class] respondsToSelector:@selector(sharedCookieStorageForGroupContainerIdentifier:)]
+        ? [NSHTTPCookieStorage sharedCookieStorageForGroupContainerIdentifier:@"group.walmart.extension"]
+        : nil;
+    NSInteger grpRestored = restore_cookie_store(grpStore, snap[@"group_cookies"]);
+
+    probe_log(@"keychain_restored", @{
+        @"added": @(added),
+        @"replaced": @(replaced),
+        @"failed": @(failed),
+        @"cookies": @(stdRestored),
+        @"group_cookies": @(grpRestored),
+        @"errs": errs
+    });
+}
+
+static void wipe_walmart_keychain_if_requested(void) {
+    NSString *flag = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kc_reset_flag"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:flag]) return;
+    [[NSFileManager defaultManager] removeItemAtPath:flag error:nil];
+
+    NSDictionary *res = perform_keychain_wipe_internal();
+
     NSHTTPCookieStorage *cs = [NSHTTPCookieStorage sharedHTTPCookieStorage];
     for (NSHTTPCookie *c in [cs.cookies copy]) [cs deleteCookie:c];
+    NSHTTPCookieStorage *gcs = [[NSHTTPCookieStorage class] respondsToSelector:@selector(sharedCookieStorageForGroupContainerIdentifier:)]
+        ? [NSHTTPCookieStorage sharedCookieStorageForGroupContainerIdentifier:@"group.walmart.extension"]
+        : nil;
+    if (gcs) {
+        for (NSHTTPCookie *c in [gcs.cookies copy]) [gcs deleteCookie:c];
+    }
     [[NSURLCache sharedURLCache] removeAllCachedResponses];
 
-    probe_log(@"keychain_wiped", @{
-        @"groups": groups,
-        @"deleted_queries": @(deleted),
-        @"left": @(left)
-    });
+    probe_log(@"keychain_wiped", res);
 }
 
 static void crash_sig_handler(int sig, siginfo_t *info, void *uap) {
@@ -810,6 +1167,8 @@ static void install_crash_probes(void) {
         return;
     }
 
+    snapshot_walmart_state_if_requested();
+    restore_walmart_state_if_requested();
     wipe_walmart_keychain_if_requested();
     install_crash_probes();
     probe_log(@"init", @{@"pid": @(getpid()), @"tmp": NSTemporaryDirectory() ?: @""});
