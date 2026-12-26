@@ -984,6 +984,20 @@ static void restore_walmart_state_if_requested(void) {
         id cls = kc_class_from_tag(row[@"class"] ?: @"");
         if (!cls) { failed++; continue; }
 
+        // Secure Enclave / hardware-backed kSecClassKey entries (e.g. TM_SID_hardware_key,
+        // FF_SEC_KEY) cannot export raw key bytes. Re-adding metadata without value_b64 creates
+        // a broken row whose SecItemCopyMatching(kSecReturnRef) returns NULL and crashes
+        // TMXProfiling in CFRetain(NULL). Skip kSecClassKey entries when value_b64 is absent
+        // (and skip orphaned public keys whose Secure Enclave private half was not exportable)
+        // so the SDK regenerates a valid hardware keypair on launch.
+        if ([cls isEqual:(__bridge id)kSecClassKey]) {
+            NSString *vb = row[@"value_b64"];
+            NSString *kc = [row[@"key_class"] isKindOfClass:[NSString class]] ? row[@"key_class"] : @"";
+            if (![vb isKindOfClass:[NSString class]] || vb.length == 0 || [kc isEqualToString:@"0"]) {
+                continue;
+            }
+        }
+
         NSMutableDictionary *add = [@{ (__bridge id)kSecClass: cls } mutableCopy];
         NSMutableDictionary *ident = [@{ (__bridge id)kSecClass: cls } mutableCopy];
 
