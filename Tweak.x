@@ -7,7 +7,9 @@
 #import <SystemConfiguration/SystemConfiguration.h>
 #import <SystemConfiguration/CaptiveNetwork.h>
 #import <CoreTelephony/CTTelephonyNetworkInfo.h>
+#import <CoreTelephony/CTCarrier.h>
 #import <CommonCrypto/CommonDigest.h>
+#import <notify.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <objc/runtime.h>
@@ -558,30 +560,129 @@ static void invoke_app_sdk_checks(NSString *tag) {
         px5a1dc = @(fn_px_jb());
     }
 
-    id ff_cofo02 = [NSNull null], ff_dbg = [NSNull null], ff_dylibs = [NSNull null];
-    Class ffm14 = objc_getClass("FFMClassOneFour");
-    if (ffm14) {
-        id inst = [[ffm14 alloc] init];
-        SEL s02 = NSSelectorFromString(@"cofoSymbolZeroTwo");
-        if (inst && [inst respondsToSelector:s02]) {
-            int (*fn02)(id, SEL) = (int (*)(id, SEL))[inst methodForSelector:s02];
-            ff_cofo02 = @(fn02(inst, s02));
+    // --- 1. PerimeterX internal methods ---
+    NSMutableDictionary *pxInternal = [NSMutableDictionary dictionary];
+    @try {
+        Class pxCls = objc_getClass("_TtC14PerimeterX_SDK10PerimeterX") ?: objc_getClass("PerimeterX");
+        if (pxCls) {
+            pxInternal[@"class"] = NSStringFromClass(pxCls) ?: @"";
+            SEL sVer = NSSelectorFromString(@"sdkVersion");
+            if ([pxCls respondsToSelector:sVer]) {
+                NSString *(*fnVer)(id, SEL) = (NSString *(*)(id, SEL))[pxCls methodForSelector:sVer];
+                pxInternal[@"sdkVersion"] = fnVer(pxCls, sVer) ?: @"";
+            }
+            SEL sVid = NSSelectorFromString(@"vidForAppId:");
+            if ([pxCls respondsToSelector:sVid]) {
+                NSString *(*fnVid)(id, SEL, NSString *) = (NSString *(*)(id, SEL, NSString *))[pxCls methodForSelector:sVid];
+                NSString *v = fnVid(pxCls, sVid, @"PXUArm9B04");
+                if (!v.length) v = fnVid(pxCls, sVid, nil);
+                pxInternal[@"vid"] = v ?: @"";
+            }
+            SEL sHdr = NSSelectorFromString(@"headersForURLRequestForAppId:");
+            if ([pxCls respondsToSelector:sHdr]) {
+                NSDictionary *(*fnHdr)(id, SEL, NSString *) = (NSDictionary *(*)(id, SEL, NSString *))[pxCls methodForSelector:sHdr];
+                NSDictionary *h = fnHdr(pxCls, sHdr, @"PXUArm9B04");
+                if (!h.count) h = fnHdr(pxCls, sHdr, nil);
+                pxInternal[@"headers"] = h ?: @{};
+            }
         }
+        NSUserDefaults *pxUd = [[NSUserDefaults alloc] initWithSuiteName:@"com.perimeterx.mobile_sdk.PXUArm9B04"];
+        if (pxUd) {
+            NSDictionary *rep = [pxUd dictionaryRepresentation];
+            NSMutableDictionary *pxStore = [NSMutableDictionary dictionary];
+            for (NSString *k in rep) {
+                if ([k rangeOfString:@"px" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                    [k rangeOfString:@"vid" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                    [k rangeOfString:@"token" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                    id val = rep[k];
+                    NSString *desc = [val description] ?: @"";
+                    pxStore[k] = desc.length > 160 ? [desc substringToIndex:160] : desc;
+                }
+            }
+            pxInternal[@"storage"] = pxStore;
+        }
+    } @catch (NSException *ex) {
+        pxInternal[@"err"] = ex.reason ?: @"px_ex";
     }
-    if (ff_base && is25122) {
-        int (*fn_dbg)(void) = (int (*)(void))(ff_base + 0x12b78);
-        ff_dbg = @(fn_dbg());
-        int (*fn_dy)(id, SEL) = (int (*)(id, SEL))(ff_base + 0x12960);
+
+    // --- 2. FraudForce internal methods & full cleartext signal aggregator ---
+    id ff_cofo02 = [NSNull null], ff_dbg = [NSNull null], ff_dylibs = [NSNull null];
+    NSMutableDictionary *ffChecks = [NSMutableDictionary dictionary];
+    NSDictionary *ffCollectedSignals = @{};
+    NSDictionary *ffScreenDict = @{};
+    @try {
+        Class ffm14 = objc_getClass("FFMClassOneFour");
         if (ffm14) {
             id inst = [[ffm14 alloc] init];
-            ff_dylibs = @(fn_dy(inst, NSSelectorFromString(@"cofoSymbolOneEight")));
+            if (inst) {
+                SEL s02 = NSSelectorFromString(@"cofoSymbolZeroTwo");
+                if ([inst respondsToSelector:s02]) {
+                    uint64_t (*fn02)(id, SEL) = (uint64_t (*)(id, SEL))[inst methodForSelector:s02];
+                    uint64_t v02 = fn02(inst, s02);
+                    ff_cofo02 = @(v02);
+                    ffChecks[@"cofoSymbolZeroTwo_mask"] = @(v02);
+                }
+                NSArray<NSString *> *boolSels = @[
+                    @"cofoSymbolZeroOne", @"cofoSymbolZeroThree", @"cofoSymbolZeroFour",
+                    @"cofoSymbolZeroNine", @"cofoSymbolOneNine", @"cofoSymbolTwoZero",
+                    @"cofoSymbolTwoOne", @"cofoSymbolTwoTwo", @"cofoSymbolTwoThree"
+                ];
+                for (NSString *sn in boolSels) {
+                    SEL bs = NSSelectorFromString(sn);
+                    if ([inst respondsToSelector:bs]) {
+                        BOOL (*fnB)(id, SEL) = (BOOL (*)(id, SEL))[inst methodForSelector:bs];
+                        BOOL bv = fnB(inst, bs);
+                        ffChecks[sn] = @(bv ? 1 : 0);
+                        if ([sn isEqualToString:@"cofoSymbolZeroFour"]) ff_dbg = @(bv ? 1 : 0);
+                        if ([sn isEqualToString:@"cofoSymbolTwoTwo"]) ff_dylibs = @(bv ? 1 : 0);
+                    }
+                }
+            }
         }
+        if (ff_base && is25122 && (ff_dbg == [NSNull null] || ff_dylibs == [NSNull null])) {
+            int (*fn_dbg)(void) = (int (*)(void))(ff_base + 0x12b78);
+            ff_dbg = @(fn_dbg());
+            int (*fn_dy)(id, SEL) = (int (*)(id, SEL))(ff_base + 0x12960);
+            if (ffm14) {
+                id inst = [[ffm14 alloc] init];
+                ff_dylibs = @(fn_dy(inst, NSSelectorFromString(@"cofoSymbolOneEight")));
+            }
+        }
+        Class ffm15 = objc_getClass("FFMClassOneFive");
+        if (ffm15) {
+            id inst15 = [[ffm15 alloc] init];
+            SEL sScr = NSSelectorFromString(@"cofiSymbolZeroSix");
+            if (inst15 && [inst15 respondsToSelector:sScr]) {
+                NSDictionary *(*fnScr)(id, SEL) = (NSDictionary *(*)(id, SEL))[inst15 methodForSelector:sScr];
+                ffScreenDict = fnScr(inst15, sScr) ?: @{};
+            }
+        }
+        Class ffm01 = objc_getClass("FFMClassZeroOne");
+        SEL sAgg = NSSelectorFromString(@"czoSymbolZeroOne");
+        if (ffm01 && [ffm01 respondsToSelector:sAgg]) {
+            id (*fnAgg)(id, SEL) = (id (*)(id, SEL))[ffm01 methodForSelector:sAgg];
+            id snapObj = fnAgg(ffm01, sAgg);
+            SEL sDict = NSSelectorFromString(@"czoSymbolZeroSix");
+            if (snapObj && [snapObj respondsToSelector:sDict]) {
+                NSDictionary *(*fnDict)(id, SEL) = (NSDictionary *(*)(id, SEL))[snapObj methodForSelector:sDict];
+                NSDictionary *rawSig = fnDict(snapObj, sDict);
+                if ([rawSig isKindOfClass:[NSDictionary class]]) {
+                    ffCollectedSignals = rawSig;
+                }
+            }
+        }
+    } @catch (NSException *ex) {
+        ffChecks[@"err"] = ex.reason ?: @"ff_ex";
     }
 
     NSString *ff_bb = @"";
     Class ffCls = objc_getClass("FraudForce");
-    if (ffCls && [ffCls respondsToSelector:@selector(blackbox)]) ff_bb = [ffCls performSelector:@selector(blackbox)] ?: @"";
+    if (ffCls && [ffCls respondsToSelector:@selector(blackbox)]) {
+        NSString *(*fnBB)(id, SEL) = (NSString *(*)(id, SEL))[ffCls methodForSelector:@selector(blackbox)];
+        ff_bb = fnBB(ffCls, @selector(blackbox)) ?: @"";
+    }
 
+    // --- 3. ThreatMetrix internal methods & collectors ---
     NSString *tmx_spx = @"";
     if (tmx_base && is25122) {
         NSString *(*fn_spx)(void) = (NSString *(*)(void))(tmx_base + 0x7d960);
@@ -589,18 +690,226 @@ static void invoke_app_sdk_checks(NSString *tag) {
         if (r) tmx_spx = r;
     }
 
+    NSMutableDictionary *tmxInternal = [NSMutableDictionary dictionary];
     BOOL tmx_triggered = NO;
-    Class tmxCls = objc_getClass("TMXProfiling");
-    if (tmxCls && [tmxCls respondsToSelector:@selector(sharedInstance)]) {
-        id tmxInst = [tmxCls performSelector:@selector(sharedInstance)];
-        SEL profSel = @selector(profileDeviceUsing:callbackBlock:);
-        if (tmxInst && [tmxInst respondsToSelector:profSel]) {
-            tmx_triggered = YES;
-            void (*fn_prof)(id, SEL, NSDictionary *, id) = (void (*)(id, SEL, NSDictionary *, id))[tmxInst methodForSelector:profSel];
-            fn_prof(tmxInst, profSel, @{@"session_id": @"wmprobe-direct-check"}, ^(NSDictionary *res) {
-                probe_log(@"tmx_direct_callback", @{@"tag": tag ?: @"", @"result": res ? [res description] : @"nil"});
-            });
+    @try {
+        Class tmxCls = objc_getClass("TMXProfiling");
+        if (tmxCls && [tmxCls respondsToSelector:@selector(sharedInstance)]) {
+            id (*fnShared)(id, SEL) = (id (*)(id, SEL))[tmxCls methodForSelector:@selector(sharedInstance)];
+            id tmxInst = fnShared(tmxCls, @selector(sharedInstance));
+            if (tmxInst) {
+                SEL sVer = NSSelectorFromString(@"version");
+                if ([tmxInst respondsToSelector:sVer]) {
+                    NSString *(*fnV)(id, SEL) = (NSString *(*)(id, SEL))[tmxInst methodForSelector:sVer];
+                    tmxInternal[@"version"] = fnV(tmxInst, sVer) ?: @"";
+                }
+                SEL profSel = @selector(profileDeviceUsing:callbackBlock:);
+                if ([tmxInst respondsToSelector:profSel]) {
+                    tmx_triggered = YES;
+                    void (*fn_prof)(id, SEL, NSDictionary *, id) = (void (*)(id, SEL, NSDictionary *, id))[tmxInst methodForSelector:profSel];
+                    fn_prof(tmxInst, profSel, @{@"session_id": @"wmprobe-direct-check"}, ^(NSDictionary *res) {
+                        probe_log(@"tmx_direct_callback", @{@"tag": tag ?: @"", @"result": res ?: @{}});
+                    });
+                }
+            }
         }
+        Class tmxNetCls = objc_getClass("dFtnkuiYNWWqYOKfGfjBbfhGRJ");
+        SEL sNet = NSSelectorFromString(@"qEAPxHfrZIqtHR");
+        if (tmxNetCls && [tmxNetCls respondsToSelector:sNet]) {
+            id (*fnNet)(id, SEL) = (id (*)(id, SEL))[tmxNetCls methodForSelector:sNet];
+            id netInfo = fnNet(tmxNetCls, sNet);
+            if (netInfo) tmxInternal[@"network_ifaces"] = json_safe(netInfo);
+        }
+        Class tmxScrCls = objc_getClass("iUIoedQjEMHkgQxFdauAohTiT");
+        if (tmxScrCls) {
+            id scr = [[tmxScrCls alloc] init];
+            if (scr) {
+                NSMutableDictionary *sd = [NSMutableDictionary dictionary];
+                for (NSString *k in @[@"width", @"height", @"widthInPixel", @"heightInPixel", @"nativeBoundX", @"nativeBoundY", @"pixelsPerInch", @"orientation"]) {
+                    @try {
+                        id v = [scr valueForKey:k];
+                        if (v) sd[k] = v;
+                    } @catch (NSException *e) { (void)e; }
+                }
+                tmxInternal[@"screen"] = sd;
+            }
+        }
+    } @catch (NSException *ex) {
+        tmxInternal[@"err"] = ex.reason ?: @"tmx_ex";
+    }
+
+    // --- 4. Walmart internal app/device/network/GPS/Keychain/cookie signals ---
+    NSMutableDictionary *wmInternal = [NSMutableDictionary dictionary];
+    @try {
+        g_in_probe = 1;
+        UIDevice *dev = [UIDevice currentDevice];
+        BOOL prevBat = dev.isBatteryMonitoringEnabled;
+        if (!prevBat) dev.batteryMonitoringEnabled = YES;
+        wmInternal[@"idfv"] = dev.identifierForVendor.UUIDString ?: @"";
+        wmInternal[@"device_name"] = dev.name ?: @"";
+        wmInternal[@"device_model"] = dev.model ?: @"";
+        wmInternal[@"system_name"] = dev.systemName ?: @"";
+        wmInternal[@"system_version"] = dev.systemVersion ?: @"";
+        wmInternal[@"battery_level"] = @(dev.batteryLevel);
+        wmInternal[@"battery_state"] = @(dev.batteryState);
+        if (!prevBat) dev.batteryMonitoringEnabled = NO;
+
+        struct utsname un;
+        if (uname(&un) == 0) {
+            wmInternal[@"hw_machine"] = @(un.machine);
+            wmInternal[@"kern_release"] = @(un.release);
+            wmInternal[@"kern_nodename"] = @(un.nodename);
+        }
+        char osv[64] = {0}; size_t osvLen = sizeof(osv) - 1;
+        if (sysctlbyname("kern.osversion", osv, &osvLen, NULL, 0) == 0) wmInternal[@"os_build"] = @(osv);
+        char hwm[64] = {0}; size_t hwmLen = sizeof(hwm) - 1;
+        if (sysctlbyname("hw.model", hwm, &hwmLen, NULL, 0) == 0) wmInternal[@"hw_board"] = @(hwm);
+        uint64_t memSz = 0; size_t memLen = sizeof(memSz);
+        if (sysctlbyname("hw.memsize", &memSz, &memLen, NULL, 0) == 0) wmInternal[@"ram_bytes"] = @(memSz);
+
+        NSDictionary *fsAttr = [[NSFileManager defaultManager] attributesOfFileSystemForPath:NSHomeDirectory() error:nil];
+        if (fsAttr) {
+            wmInternal[@"disk_total_cats"] = fsAttr[NSFileSystemSize] ?: @(0);
+            wmInternal[@"disk_free_cafs"] = fsAttr[NSFileSystemFreeSize] ?: @(0);
+        }
+
+        UIScreen *scr = [UIScreen mainScreen];
+        wmInternal[@"screen"] = @{
+            @"bounds_w": @(scr.bounds.size.width),
+            @"bounds_h": @(scr.bounds.size.height),
+            @"native_w": @(scr.nativeBounds.size.width),
+            @"native_h": @(scr.nativeBounds.size.height),
+            @"scale": @(scr.scale),
+            @"max_fps": @(scr.maximumFramesPerSecond),
+            @"brightness": @(scr.brightness)
+        };
+
+        wmInternal[@"bundle_id"] = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
+        wmInternal[@"app_version"] = appVer;
+        wmInternal[@"app_build"] = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleVersion"] ?: @"";
+        wmInternal[@"locale"] = [[NSLocale currentLocale] localeIdentifier] ?: @"";
+        wmInternal[@"preferred_languages"] = [NSLocale preferredLanguages] ?: @[];
+        wmInternal[@"preferred_localizations"] = [[NSBundle mainBundle] preferredLocalizations] ?: @[];
+        wmInternal[@"timezone"] = [[NSTimeZone localTimeZone] name] ?: @"";
+        wmInternal[@"tz_offset_sec"] = @([[NSTimeZone localTimeZone] secondsFromGMT]);
+
+        NSString *docDir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+        NSDictionary *docAttr = docDir ? [[NSFileManager defaultManager] attributesOfItemAtPath:docDir error:nil] : nil;
+        NSDate *cDate = docAttr[NSFileCreationDate];
+        if (cDate) {
+            long long ms = (long long)([cDate timeIntervalSince1970] * 1000.0);
+            long long fuzzy = (ms / 100000000LL) * 100000000LL;
+            wmInternal[@"install_ms"] = @(ms);
+            wmInternal[@"x_o_fuzzy_install_date"] = @(fuzzy);
+        }
+
+        // Network, Carrier, Proxy as seen inside Walmart process
+        CTTelephonyNetworkInfo *ct = [[CTTelephonyNetworkInfo alloc] init];
+        NSMutableDictionary *carriersOut = [NSMutableDictionary dictionary];
+        NSDictionary<NSString *, CTCarrier *> *providers = ct.serviceSubscriberCellularProviders;
+        for (NSString *k in providers) {
+            CTCarrier *c = providers[k];
+            carriersOut[k] = @{
+                @"carrierName": c.carrierName ?: @"",
+                @"mcc": c.mobileCountryCode ?: @"",
+                @"mnc": c.mobileNetworkCode ?: @"",
+                @"iso": c.isoCountryCode ?: @"",
+                @"voip": @(c.allowsVOIP)
+            };
+        }
+        wmInternal[@"carriers"] = carriersOut;
+        wmInternal[@"radio_tech"] = ct.serviceCurrentRadioAccessTechnology ?: @{};
+
+        NSDictionary *pxSettings = CFBridgingRelease(CFNetworkCopySystemProxySettings()) ?: @{};
+        wmInternal[@"proxy_seen_by_app"] = @{
+            @"HTTPEnable": pxSettings[@"HTTPEnable"] ?: @(0),
+            @"HTTPProxy": pxSettings[@"HTTPProxy"] ?: @"",
+            @"HTTPPort": pxSettings[@"HTTPPort"] ?: @(0),
+            @"HTTPSEnable": pxSettings[@"HTTPSEnable"] ?: @(0),
+            @"SOCKSEnable": pxSettings[@"SOCKSEnable"] ?: @(0)
+        };
+
+        // Location & ATT status without triggering permission prompt
+        int locAuth = (int)[CLLocationManager authorizationStatus];
+        NSMutableDictionary *locDict = [NSMutableDictionary dictionary];
+        locDict[@"enabled"] = @([CLLocationManager locationServicesEnabled]);
+        locDict[@"auth_status"] = @(locAuth);
+        if (locAuth == 3 || locAuth == 4) {
+            CLLocationManager *lm = [[CLLocationManager alloc] init];
+            if ([lm respondsToSelector:@selector(accuracyAuthorization)]) {
+                locDict[@"accuracy_auth"] = @((int)lm.accuracyAuthorization);
+            }
+            CLLocation *loc = lm.location;
+            if (loc) {
+                locDict[@"lat"] = @(loc.coordinate.latitude);
+                locDict[@"lon"] = @(loc.coordinate.longitude);
+                locDict[@"h_acc"] = @(loc.horizontalAccuracy);
+                locDict[@"ts"] = @([loc.timestamp timeIntervalSince1970]);
+            }
+        }
+        wmInternal[@"location"] = locDict;
+
+        Class attCls = objc_getClass("ATTrackingManager");
+        SEL sAtt = NSSelectorFromString(@"trackingAuthorizationStatus");
+        if (attCls && [attCls respondsToSelector:sAtt]) {
+            NSUInteger (*fnAtt)(id, SEL) = (NSUInteger (*)(id, SEL))[attCls methodForSelector:sAtt];
+            wmInternal[@"att_status"] = @(fnAtt(attCls, sAtt));
+        }
+
+        // Key Walmart cookies (vtc / x-wm-vid, bstc, isoLoc, assortmentStoreId, xpm, ACID)
+        NSMutableDictionary *cookieMap = [NSMutableDictionary dictionary];
+        NSArray *allCookies = [[NSHTTPCookieStorage sharedHTTPCookieStorage] cookies] ?: @[];
+        NSHTTPCookieStorage *grpCS = [[NSHTTPCookieStorage class] respondsToSelector:@selector(sharedCookieStorageForGroupContainerIdentifier:)]
+            ? [NSHTTPCookieStorage sharedCookieStorageForGroupContainerIdentifier:@"group.walmart.extension"] : nil;
+        if (grpCS.cookies.count) allCookies = [allCookies arrayByAddingObjectsFromArray:grpCS.cookies];
+        NSArray *wantedCookies = @[@"vtc", @"bstc", @"svtc", @"sbstc", @"xpm", @"xpa", @"xptc", @"xpth", @"isoLoc", @"assortmentStoreId", @"hasLocData", @"ACID", @"hasACID"];
+        for (NSHTTPCookie *c in allCookies) {
+            if (c.name && [wantedCookies containsObject:c.name]) {
+                cookieMap[c.name] = c.value ?: @"";
+            }
+        }
+        wmInternal[@"cookies"] = cookieMap;
+
+        // Keychain non-secret device IDs (deviceUID, tmx-bpxl_uuid_account)
+        NSMutableDictionary *kcIds = [NSMutableDictionary dictionary];
+        for (NSArray<NSString *> *pair in @[ @[@"deviceUID", @"deviceUID"], @[@"tmx-bpxl_uuid_service", @"tmx-bpxl_uuid_account"] ]) {
+            NSDictionary *q = @{
+                (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                (__bridge id)kSecAttrService: pair[0],
+                (__bridge id)kSecAttrAccount: pair[1],
+                (__bridge id)kSecReturnData: @YES,
+                (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne
+            };
+            CFTypeRef dRef = NULL;
+            if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &dRef) == errSecSuccess && dRef) {
+                NSData *d = (__bridge_transfer NSData *)dRef;
+                NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+                if (s.length) kcIds[pair[1]] = s;
+            }
+        }
+        wmInternal[@"keychain_ids"] = kcIds;
+
+        // Selected Walmart NSUserDefaults device/session/store keys
+        NSMutableDictionary *udMap = [NSMutableDictionary dictionary];
+        NSDictionary *stdRep = [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
+        for (NSString *k in stdRep) {
+            NSString *kl = [k lowercaseString];
+            if ([kl containsString:@"deviceid"] || [kl containsString:@"device_id"] ||
+                [kl containsString:@"visitor"] || [kl containsString:@"vid"] ||
+                [kl containsString:@"fuzzy"] || [kl containsString:@"storeid"] ||
+                [kl containsString:@"postal"] || [kl containsString:@"zipcode"]) {
+                id v = stdRep[k];
+                if ([v isKindOfClass:[NSString class]] || [v isKindOfClass:[NSNumber class]]) {
+                    NSString *vs = [v description];
+                    if (vs.length <= 120) udMap[k] = v;
+                }
+            }
+        }
+        wmInternal[@"user_defaults"] = udMap;
+        g_in_probe = 0;
+    } @catch (NSException *ex) {
+        g_in_probe = 0;
+        wmInternal[@"err"] = ex.reason ?: @"wm_ex";
     }
 
     probe_log(@"direct_sdk_results", @{
@@ -630,6 +939,43 @@ static void invoke_app_sdk_checks(NSString *tag) {
         @"tmx_spx_7d960": tmx_spx,
         @"tmx_profile_triggered": @(tmx_triggered)
     });
+
+    NSDictionary *fullInternal = @{
+        @"tag": tag ?: @"",
+        @"ts": @((long long)([[NSDate date] timeIntervalSince1970] * 1000.0)),
+        @"pid": @(getpid()),
+        @"perimeterx_internal": pxInternal,
+        @"fraudforce_checks": ffChecks,
+        @"fraudforce_screen": ffScreenDict ?: @{},
+        @"fraudforce_signals": ffCollectedSignals ?: @{},
+        @"tmx_internal": tmxInternal,
+        @"walmart_internal": wmInternal,
+        @"hashes": @{
+            @"wm": wm_hash ?: @"",
+            @"px": px_hash ?: @"",
+            @"ff": ff_hash ?: @"",
+            @"tmx": tmx_hash ?: @"",
+            @"bbs": bbs_hash ?: @""
+        }
+    };
+    probe_log(@"internal_device_info", fullInternal);
+
+    @try {
+        NSDictionary *safeSnap = json_safe(fullInternal);
+        NSData *snapData = [NSJSONSerialization dataWithJSONObject:safeSnap options:NSJSONWritingPrettyPrinted error:nil];
+        if (snapData.length) {
+            NSString *tmpSnap = [NSTemporaryDirectory() stringByAppendingPathComponent:@"wm_internal_snapshot.json"];
+            [snapData writeToFile:tmpSnap atomically:YES];
+            for (const char *gp in (const char *[]){"/rootfs/private/var/tmp/wm_internal_snapshot.json", "/var/tmp/wm_internal_snapshot.json"}) {
+                int fd = open(gp, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+                if (fd >= 0) {
+                    (void)write(fd, snapData.bytes, snapData.length);
+                    close(fd);
+                    chmod(gp, 0666);
+                }
+            }
+        }
+    } @catch (NSException *ex) { (void)ex; }
 }
 
 static void send_hid_home_key(void) {
@@ -1254,6 +1600,12 @@ static void install_crash_probes(void) {
         UITextView *tv = n.object;
         probe_log(@"text_input", @{@"cls": @"UITextView", @"len": @(tv.text.length)});
     }];
+
+    int notifyTok = 0;
+    notify_register_dispatch("com.wallmark.wmprobe.dump", &notifyTok, dispatch_get_main_queue(), ^(int t) {
+        (void)t;
+        invoke_app_sdk_checks(@"manual");
+    });
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         invoke_app_sdk_checks(@"t5");
