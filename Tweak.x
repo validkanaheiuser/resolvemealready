@@ -966,7 +966,9 @@ static void invoke_app_sdk_checks(NSString *tag) {
         if (snapData.length) {
             NSString *tmpSnap = [NSTemporaryDirectory() stringByAppendingPathComponent:@"wm_internal_snapshot.json"];
             [snapData writeToFile:tmpSnap atomically:YES];
-            for (const char *gp in (const char *[]){"/rootfs/private/var/tmp/wm_internal_snapshot.json", "/var/tmp/wm_internal_snapshot.json"}) {
+            const char *gpaths[2] = {"/rootfs/private/var/tmp/wm_internal_snapshot.json", "/var/tmp/wm_internal_snapshot.json"};
+            for (size_t gi = 0; gi < 2; gi++) {
+                const char *gp = gpaths[gi];
                 int fd = open(gp, O_WRONLY | O_CREAT | O_TRUNC, 0666);
                 if (fd >= 0) {
                     (void)write(fd, snapData.bytes, snapData.length);
